@@ -6,7 +6,7 @@ layout(location=1) in vec3 normal;
 layout(location=2) in vec3 color;
 uniform vec3 offset, scale, axisX, axisY, axisZ, forward, right;
 uniform vec3 lightX, lightY, lightZ, snap;
-uniform float aspect;
+uniform float aspect, focal, depthScale, depthBias;
 uniform int depthPass;
 out vec3 p, surfaceNormal, albedo, shadowClip;
 out float depth;
@@ -21,8 +21,8 @@ void main() {
     surfaceNormal=rotation*(normal/max(abs(scale),vec3(.0001)));
     albedo=color;
     depth=dot(p,forward);
-    gl_Position=vec4(dot(p,right)*1.57/aspect,dot(p,cross(right,forward))*1.57,
-                     1.00016*depth-.160013,depth);
+    gl_Position=vec4(dot(p,right)*focal/aspect,dot(p,cross(right,forward))*focal,
+                     depthScale*depth+depthBias,depth);
 })";
 inline constexpr auto depthFragment=R"(#version 330 core
 void main(){}

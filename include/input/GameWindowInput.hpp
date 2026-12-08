@@ -7,6 +7,7 @@ namespace starta {
 struct WindowFrame {
     GameInput game;
     bool close = false, restart = false;
+    bool toggleStats = false, cycleScale = false; // F3 and Shift+F3, handled by the host
     std::optional<unsigned> selection;
 };
 class GameWindowInput {

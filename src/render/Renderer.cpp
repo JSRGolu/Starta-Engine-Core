@@ -8,8 +8,8 @@ constexpr auto skyVS = R"(#version 330 core
 layout(location=0) in vec3 position;out vec2 uv;
 void main(){uv=position.xy;gl_Position=vec4(uv,1.,1.);})";
 constexpr auto skyFS = R"(#version 330 core
-in vec2 uv;out vec4 pixel;uniform vec3 forward,right,sunDirection,sunlight,horizonColor,zenithColor;uniform float aspect;
-void main(){vec3 ray=normalize(forward+right*uv.x*aspect/1.57+cross(right,forward)*uv.y/1.57);
+in vec2 uv;out vec4 pixel;uniform vec3 forward,right,sunDirection,sunlight,horizonColor,zenithColor;uniform float aspect,focal;
+void main(){vec3 ray=normalize(forward+right*uv.x*aspect/focal+cross(right,forward)*uv.y/focal);
 vec3 sky=mix(horizonColor,zenithColor,smoothstep(0.,.78,ray.y));
 float alignment=max(dot(ray,sunDirection),0.);
 float disc=smoothstep(.99991,.99997,alignment);
@@ -49,8 +49,23 @@ void Renderer::upload(Coord c, const Mesh &mesh) {
     tiles.try_emplace(c, gl).first->second.upload(mesh);
 }
 void Renderer::release(Coord c) { tiles.erase(c); }
+void Renderer::draw(const GpuMesh &mesh) {
+    if (stats)
+        ++stats->drawCalls;
+    mesh.draw();
+}
 void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsigned width,
                       unsigned height, int radius, bool wire, const Scene *entities) {
+    renderView(cam, bodies, {width, height}, double(width) / std::max(1u, height), radius, wire,
+               entities);
+}
+void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, const FrameSize &frame,
+                      int radius, bool wire, const Scene *entities) {
+    renderView(cam, bodies, frame.scene, frame.aspect, radius, wire, entities);
+}
+void Renderer::renderView(const Camera &cam, std::span<const RigidBody> bodies, PixelSize viewport,
+                          double aspect, int radius, bool wire, const Scene *entities) {
+    const auto &lens = entities ? entities->rig.projection : defaultProjection;
     const auto &lighting=entities ? entities->lighting : defaultLighting;
     const auto sun=unit(lighting.sunDirection);
     const auto sunlight=lighting.sunColor*std::max(0.f,lighting.sunIntensity);
@@ -71,6 +86,7 @@ void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsi
     bool shadows=lighting.shadows && lighting.sunIntensity>0;
     glEnable(GL_DEPTH_TEST);
     if(shadows) {
+        if(stats)stats->begin(GpuPass::Shadow);
         GLint target;
         glGetIntegerv(0x8CA6,&target); // GL_DRAW_FRAMEBUFFER_BINDING
         shadowMap.begin();
@@ -80,14 +96,18 @@ void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsi
         drawGeometry(depthOnly,cam,bodies,entities,true);
         gl.BindFramebuffer(0x8CA9,target);
     }
-    glViewport(0,0,width,height);
+    if(stats)stats->begin(GpuPass::Scene);
+    glViewport(0,0,GLsizei(viewport.x),GLsizei(viewport.y));
     glClear(GL_DEPTH_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
     auto view=[&](ShaderProgram &p) {
         p.use();
         p.uniform("forward",cam.forward());
         p.uniform("right",cam.right());
-        p.uniform("aspect",float(width)/std::max(1u,height));
+        p.uniform("aspect",float(aspect));
+        p.uniform("focal",float(lens.focal));
+        p.uniform("depthScale",lens.depthScale);
+        p.uniform("depthBias",lens.depthBias);
         p.uniform("sunDirection",sun);
         p.uniform("sunlight",sunlight);
     };
@@ -136,6 +156,7 @@ void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsi
     drawGeometry(scene,cam,bodies,entities,false);
     if(wire)glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
     glBindTexture(GL_TEXTURE_2D,0);
+    if(stats)stats->end();
 }
 void Renderer::drawGeometry(ShaderProgram &pass,const Camera &cam,std::span<const RigidBody> bodies,
                             const Scene *entities,bool depthPass) {
@@ -148,13 +169,13 @@ void Renderer::drawGeometry(ShaderProgram &pass,const Camera &cam,std::span<cons
     for (auto &[coord, mesh] : tiles) {
         // Subtract in double before uploading floats, preserving nearby geometry far from spawn.
         pass.uniform("offset", origin(coord) - cam.position);
-        mesh.draw();
+        draw(mesh);
     }
     for (size_t i = 1; i < bodies.size(); ++i) {
         auto &b = bodies[i];
         pass.uniform("offset", b.position - cam.position);
         pass.uniform("scale", b.extent());
-        (b.shape == Shape::Box ? box : sphere).draw();
+        draw(b.shape == Shape::Box ? box : sphere);
     }
     if (entities) {
         for (auto &e : entities->entities()) {
@@ -174,7 +195,7 @@ void Renderer::drawGeometry(ShaderProgram &pass,const Camera &cam,std::span<cons
             pass.uniform("scale", tr.scale);
             pass.uniform("tint", m.tint);
             pass.uniform("emission", m.emission);
-            it->second.draw();
+            draw(it->second);
         }
     }
 }

@@ -1,4 +1,5 @@
 #include "mesh/PrimitiveFactory.hpp"
+#include "render/GraphicsSettings.hpp"
 #include "scene/SceneManager.hpp"
 #include <iostream>
 using namespace starta;
@@ -113,6 +114,45 @@ void rayTests() {
               !PrimitiveFactory::createPlane()->empty() &&
               !PrimitiveFactory::createCylinder()->empty(),
           "Shared primitives");
+    // Shared Projection round-trip across aspects and camera orientations.
+    Projection proj;
+    Camera cam;
+    cam.position = {3.5, 2.2, -1.7};
+    cam.yaw = .42;
+    cam.pitch = -.18;
+    for (double aspect : {1.0, 4.0 / 3.0, 16.0 / 10.0, 16.0 / 9.0, 21.0 / 9.0}) {
+        for (Vec3 offset : {Vec3{0, 0, -5}, Vec3{1.4, -.8, -4.2}, Vec3{-2.1, 1.3, -6.0}}) {
+            Vec3 target = cam.position + cam.forward() * (-offset.z) + cam.right() * offset.x +
+                          cross(cam.right(), cam.forward()) * offset.y;
+            auto projected = proj.project(cam, target, aspect);
+            check(projected.has_value(), "Point in front projects");
+            auto back = proj.ray(cam, projected->x, projected->y, aspect);
+            Vec3 delta = target - back.origin;
+            double along = dot(delta, back.direction);
+            check(along > 0 && length(delta - back.direction * along) < 1e-9,
+                  "Projection round-trip");
+        }
+        check(!proj.project(cam, cam.position - cam.forward() * 2, aspect).has_value(),
+              "Point behind camera rejected");
+    }
+    // FrameSize and GraphicsSettings scaling.
+    check(FrameSize::make({0, 0}, {0, 0}, 1.f).empty(), "Empty FrameSize");
+    auto retina = FrameSize::make({640, 400}, {1280, 800}, .75f);
+    check(retina.scene == PixelSize{960, 600} && std::abs(retina.contentScale - 2.0) < 1e-9 &&
+              std::abs(retina.aspect - 1.6) < 1e-9,
+          "Retina FrameSize");
+    auto tiny = FrameSize::make({2, 2}, {2, 2}, .5f);
+    check(tiny.scene == PixelSize{1, 1}, "Minimum scene pixel size");
+    GraphicsSettings gs;
+    check(gs.resolvedScale(1.0) == 1.f && gs.resolvedScale(2.0) == .75f, "Automatic scale");
+    gs.renderScale = .82f;
+    check(gs.resolvedScale(1.0) == .85f, "Nearest scale snap");
+    gs.renderScale = .4f;
+    check(gs.resolvedScale(1.0) == .5f, "Lowest scale snap");
+    // Picking with FrameSize stays invariant under render scale and content scale.
+    auto r1 = rig.screenToWorldRay(320, 200, FrameSize::make({640, 400}, {640, 400}, 1.f));
+    auto r2 = rig.screenToWorldRay(320, 200, FrameSize::make({640, 400}, {1280, 800}, .75f));
+    check(length(r1.direction - r2.direction) < 1e-12, "Picking invariant to scale");
 }
 void streamedScene() {
     SceneManager manager;

@@ -2,6 +2,7 @@
 #include <SFML/OpenGL.hpp>
 #include <SFML/Window/Context.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #ifndef APIENTRY
@@ -54,7 +55,28 @@ class GlFunctions {
     STARTA_GL(GLint, GetUniformLocation, GLuint, const char *);
     STARTA_GL(void, Uniform3f, GLint, GLfloat, GLfloat, GLfloat);
     STARTA_GL(void, Uniform1f, GLint, GLfloat);
+    // Off-screen scene targets and GPU timing (core in OpenGL 3.3).
+    STARTA_GL(void, GenRenderbuffers, GLsizei, GLuint *);
+    STARTA_GL(void, DeleteRenderbuffers, GLsizei, const GLuint *);
+    STARTA_GL(void, BindRenderbuffer, GLenum, GLuint);
+    STARTA_GL(void, RenderbufferStorage, GLenum, GLenum, GLsizei, GLsizei);
+    STARTA_GL(void, RenderbufferStorageMultisample, GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+    STARTA_GL(void, FramebufferRenderbuffer, GLenum, GLenum, GLenum, GLuint);
+    STARTA_GL(void, BlitFramebuffer, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+              GLbitfield, GLenum);
+    STARTA_GL(void, GenQueries, GLsizei, GLuint *);
+    STARTA_GL(void, DeleteQueries, GLsizei, const GLuint *);
+    STARTA_GL(void, BeginQuery, GLenum, GLuint);
+    STARTA_GL(void, EndQuery, GLenum);
+    STARTA_GL(void, GetQueryObjectui64v, GLuint, GLenum, std::uint64_t *);
 #undef STARTA_GL
 };
 inline constexpr GLenum ArrayBuffer = 0x8892, StaticDraw = 0x88e4, DynamicDraw = 0x88e8;
+inline constexpr GLenum FramebufferTarget = 0x8D40, ReadFramebuffer = 0x8CA8,
+                        DrawFramebuffer = 0x8CA9, DrawFramebufferBinding = 0x8CA6,
+                        ReadFramebufferBinding = 0x8CAA, RenderbufferTarget = 0x8D41,
+                        ColorAttachment0 = 0x8CE0, DepthAttachment = 0x8D00,
+                        FramebufferComplete = 0x8CD5, DepthComponent24 = 0x81A6,
+                        TimeElapsed = 0x88BF, QueryResult = 0x8866,
+                        QueryResultAvailable = 0x8867;
 } // namespace starta

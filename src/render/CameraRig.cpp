@@ -17,8 +17,9 @@ void CameraRig::follow(Vec3 target, double dt) {
 Ray CameraRig::screenToWorldRay(double x, double y, unsigned w, unsigned h) const {
     w = std::max(1u, w);
     h = std::max(1u, h);
-    auto f = camera.forward(), r = camera.right(), u = cross(r, f);
-    return {camera.position,
-            unit(f + r * ((2 * x / w - 1) * w / h / 1.57) + u * ((1 - 2 * y / h) / 1.57))};
+    return projection.ray(camera, 2 * x / w - 1, 1 - 2 * y / h, double(w) / h);
+}
+Ray CameraRig::screenToWorldRay(double x, double y, const FrameSize &frame) const {
+    return projection.ray(camera, frame.ndcX(x), frame.ndcY(y), frame.aspect);
 }
 } // namespace starta

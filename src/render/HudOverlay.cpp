@@ -1,6 +1,7 @@
 #include "render/HudOverlay.hpp"
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 namespace starta {
 namespace {
 constexpr auto vs = R"(#version 330 core
@@ -46,7 +47,20 @@ constexpr unsigned char font[][5] = {{0x7e, 0x11, 0x11, 0x11, 0x7e},
                                      {1, 0x71, 9, 5, 3},
                                      {0x36, 0x49, 0x49, 0x49, 0x36},
                                      {6, 0x49, 0x49, 0x29, 0x1e},
-                                     {8, 8, 8, 8, 8}};
+                                     {8, 8, 8, 8, 8},
+                                     {0, 0x60, 0x60, 0, 0},
+                                     {0, 0x36, 0x36, 0, 0},
+                                     {0x23, 0x13, 8, 0x64, 0x62},
+                                     {0x40, 0x30, 8, 6, 1}};
+int glyph(char ch) {
+    constexpr std::string_view extra = "-.:%/";
+    if (ch >= 'A' && ch <= 'Z')
+        return ch - 'A';
+    if (ch >= '0' && ch <= '9')
+        return 26 + ch - '0';
+    auto k = extra.find(ch);
+    return k == extra.npos ? -1 : int(36 + k);
+}
 } // namespace
 HudOverlay::HudOverlay(GlFunctions &gl) : program(gl, vs, fs), gpu(gl) {}
 void HudOverlay::rect(float x, float y, float w, float h, Vec3 c) {
@@ -62,10 +76,7 @@ void HudOverlay::rect(float x, float y, float w, float h, Vec3 c) {
 }
 void HudOverlay::text(float x, float y, const std::string &s, float scale, Vec3 color) {
     for (char ch : s) {
-        int index = ch >= 'A' && ch <= 'Z'   ? ch - 'A'
-                    : ch >= '0' && ch <= '9' ? 26 + ch - '0'
-                    : ch == '-'              ? 36
-                                             : -1;
+        int index = glyph(ch);
         if (index >= 0) {
             for (int col = 0; col < 5; ++col) {
                 for (int row = 0; row < 7; ++row) {
@@ -79,6 +90,9 @@ void HudOverlay::text(float x, float y, const std::string &s, float scale, Vec3 
     }
 }
 void HudOverlay::draw(const HudCanvas &canvas, unsigned w, unsigned h) {
+    draw(canvas, FrameSize::make({w, h}, {w, h}, 1));
+}
+void HudOverlay::draw(const HudCanvas &canvas, const FrameSize &frame) {
     vertices.clear();
     for (const auto &item : canvas.items) {
         if (item.scale > 0)
@@ -86,9 +100,15 @@ void HudOverlay::draw(const HudCanvas &canvas, unsigned w, unsigned h) {
         else
             rect(item.x, item.y, item.w, item.h, item.color);
     }
+    flush(frame);
+}
+void HudOverlay::flush(const FrameSize &frame) {
+    // Layout is in window units; the viewport covers every drawable pixel, so text is
+    // rasterized at native resolution regardless of the scene's render scale.
+    glViewport(0, 0, GLsizei(frame.drawable.x), GLsizei(frame.drawable.y));
     glDisable(GL_DEPTH_TEST);
     program.use();
-    program.uniform("viewport", {double(w), double(h), 1});
+    program.uniform("viewport", {double(frame.window.x), double(frame.window.y), 1});
     gpu.upload(vertices, DynamicDraw);
     gpu.draw();
 }
@@ -157,10 +177,6 @@ void HudOverlay::draw(unsigned w, unsigned h, const Camera &camera, int fps, boo
         text(x + 14, 193, "UP DOWN SELECT   TYPE HEX", 1.25, muted);
         text(x + 14, 211, "ENTER APPLY   TAB CLOSE", 1.25, muted);
     }
-    glDisable(GL_DEPTH_TEST);
-    program.use();
-    program.uniform("viewport", {double(w), double(h), 1});
-    gpu.upload(vertices, DynamicDraw);
-    gpu.draw();
+    flush(FrameSize::make({w, h}, {w, h}, 1));
 }
 } // namespace starta
