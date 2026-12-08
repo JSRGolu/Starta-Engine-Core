@@ -1,4 +1,5 @@
 #pragma once
+#include "scene/AudioSourceComponent.hpp"
 #include "scene/Behavior.hpp"
 #include "scene/ColliderComponent.hpp"
 #include "scene/InstancedMeshComponent.hpp"
@@ -6,6 +7,7 @@
 #include "scene/PointLightComponent.hpp"
 #include "scene/ReflectionProbeComponent.hpp"
 #include "scene/RigidBodyComponent.hpp"
+#include "scene/SkinnedMeshComponent.hpp"
 #include "scene/TransformComponent.hpp"
 #include <cstdint>
 #include <memory>
@@ -25,6 +27,7 @@ class Entity {
     // Dirty-flagged world transform cache (avoids recomputing static subtrees).
     mutable WorldTransform cachedWorld{};
     mutable Vec3 cachedPos{}, cachedRot{}, cachedScale{1, 1, 1};
+    mutable std::optional<Quat> cachedOrient;
     mutable std::uint64_t cachedParentVersion = 0;
     mutable std::uint64_t worldVer = 0;
     mutable bool worldInitialized = false;
@@ -46,6 +49,8 @@ class Entity {
     std::optional<ReflectionProbeComponent> reflectionProbe;
     std::optional<MeshComponent> mesh;
     std::optional<InstancedMeshComponent> instancedMesh;
+    std::optional<SkinnedMeshComponent> skinnedMesh;
+    std::optional<AudioSourceComponent> audioSource;
     std::optional<RigidBodyComponent> body;
     std::optional<ColliderComponent> collider;
     Scene &scene() const { return parent; }

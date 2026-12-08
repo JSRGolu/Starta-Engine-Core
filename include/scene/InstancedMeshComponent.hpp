@@ -13,6 +13,7 @@ struct MeshInstance {
 /// draw call without allocating individual Scene entities. Supports cluster-level frustum culling.
 struct InstancedMeshComponent {
     MeshAsset asset;
+    UvAsset uvs;
     MaterialPtr material;
     std::vector<MeshInstance> instances;
     bool visible = true;

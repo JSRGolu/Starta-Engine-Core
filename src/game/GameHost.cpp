@@ -1,3 +1,4 @@
+#include "audio/AudioDevice.hpp"
 #include "game/GameHost.hpp"
 #include "game/WindowSurface.hpp"
 #include "input/GameWindowInput.hpp"
@@ -28,8 +29,11 @@ Antialiasing effectiveAa(Antialiasing requested, int maxSamples) {
     return requested;
 }
 void drawStats(HudCanvas &canvas, const FrameSize &f, const FrameStats &stats, Antialiasing activeAa,
-               bool vsync, bool dynRes) {
+               bool vsync, bool dynRes, const AudioTelemetry &audioStats, bool audioOpen) {
     auto ms = [&](GpuPass p) { return fixed(stats.gpuMs(p), 2); };
+    float peakDb = audioStats.peakLinear > 1e-4f
+                       ? 20.f * std::log10(audioStats.peakLinear)
+                       : -80.f;
     std::string lines[] = {
         "SCENE " + std::to_string(int(std::lround(f.renderScale * 100))) + "%" +
             (dynRes ? " DYN" : "") + "  " + pixels(f.scene) + "   DRAWABLE " + pixels(f.drawable) +
@@ -43,11 +47,14 @@ void drawStats(HudCanvas &canvas, const FrameSize &f, const FrameStats &stats, A
             std::to_string(stats.lastRenderedInstances) + "  TRIS " +
             std::to_string(stats.lastRenderedTriangles / 1000) + "K  CULL " +
             std::to_string(stats.lastCulledEntities) + "/" +
-            std::to_string(stats.lastCulledChunks) + "  AA " + name(activeAa) +
-            "  SHIFT-F3 SCALE  F4 AA",
+            std::to_string(stats.lastCulledChunks) + "  AA " + name(activeAa),
+        "AUDIO " + std::string(audioOpen ? "48KHZ" : "OFF") + "  VOICES " +
+            std::to_string(audioStats.activeVoices) + "/" + std::to_string(AudioMixer::maxVoices) +
+            "  PEAK " + fixed(peakDb, 1) + " DB  DSP " + fixed(audioStats.dspMicros / 1000.0, 2) +
+            " MS   SHIFT-F3 SCALE  F4 AA",
     };
-    float y = float(f.window.y) - 86;
-    canvas.rect(16, y - 8, 720, 60, {.06, .07, .065});
+    float y = float(f.window.y) - 102;
+    canvas.rect(16, y - 8, 720, 76, {.06, .07, .065});
     for (auto &line : lines) {
         canvas.text(24, y, line, 1, {.86, .93, .80});
         y += 16;
@@ -79,16 +86,19 @@ int GameHost::run(SceneManager &games, bool smoke) {
     DynamicScaler scaler;
     const int maxSamples = RenderTarget::maxSupportedSamples();
     GameWindowInput input(window);
+    AudioDevice audioDevice(!smoke);
     std::unique_ptr<Renderer> renderer;
 
     auto load = [&](size_t index) {
         input.release();
+        audioDevice.mixer().stopAll(0.015f, true);
         games.load(index);
         renderer = std::make_unique<Renderer>(gl);
         renderer->stats = &stats;
         renderer->linearOutput = true; // Render linear HDR for PresentPass.
         renderer->depthPrePass = settings.depthPrePass;
         auto &s = games.scene();
+        s.audio.attach(&audioDevice.mixer());
         renderer->observe(s.terrain);
         for (auto &c : s.terrain.residents())
             renderer->upload(c.coord, ChunkMesher::build(c, s.terrain.router.seeds()));
@@ -140,6 +150,7 @@ int GameHost::run(SceneManager &games, bool smoke) {
         double dt = clock.restart().asSeconds();
         double stepDt = smoke ? 1. / 60 : dt;
         s.tick(stepDt, frame.game);
+        s.audio.sync(s, stepDt);
         renderer->advanceTime(stepDt);
 
         auto size = window.getSize();
@@ -185,7 +196,8 @@ int GameHost::run(SceneManager &games, bool smoke) {
         stats.targetBytes = target.bytes() + present.bytes() + renderer->auxTargetBytes();
         if (overlay)
             drawStats(canvas, frameSize, stats, activeAa, vsync,
-                      settings.dynamicResolution && !chosenScale);
+                      settings.dynamicResolution && !chosenScale,
+                      audioDevice.mixer().telemetry(), audioDevice.isOutputOpen());
         hud.draw(canvas, frameSize);
         stats.end();
         window.display();

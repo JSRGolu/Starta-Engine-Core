@@ -36,6 +36,8 @@ void main() {
 })";
 
 constexpr double texturePeriod = 64.0;
+constexpr std::size_t boneUboBytes = Skeleton::maxBones * 16 * sizeof(float);
+
 Vec3 wrapOrigin(Vec3 p) {
     return {p.x - std::floor(p.x / texturePeriod) * texturePeriod,
             p.y - std::floor(p.y / texturePeriod) * texturePeriod,
@@ -52,11 +54,30 @@ void writeVec4(float dst[4], Vec3 v, float w) {
 }
 } // namespace
 
+bool Renderer::AssetKey::operator<(const AssetKey &o) const {
+    auto cmp = [](const auto &a, const auto &b) {
+        if (a.owner_before(b))
+            return -1;
+        if (b.owner_before(a))
+            return 1;
+        return 0;
+    };
+    if (int c = cmp(mesh, o.mesh); c != 0)
+        return c < 0;
+    if (int c = cmp(uvs, o.uvs); c != 0)
+        return c < 0;
+    return cmp(skin, o.skin) < 0;
+}
+
 bool Renderer::BatchKey::operator<(const BatchKey &o) const {
-    return std::tie(mesh, albedoTex, roughTex, roughness, metallic, uvScale, pbr, triplanar,
-                    doubleSided, flipped, isWater) <
-           std::tie(o.mesh, o.albedoTex, o.roughTex, o.roughness, o.metallic, o.uvScale, o.pbr,
-                    o.triplanar, o.doubleSided, o.flipped, o.isWater);
+    return std::tie(mesh, albedoTex, roughTex, normalTex, heightTex, emissiveTex, aoTex, roughness,
+                    metallic, uvScale, normalStrength, heightScale, aoStrength, emissiveR,
+                    emissiveG, emissiveB, pbr, triplanar, doubleSided, flipped, isWater,
+                    packedMr) <
+           std::tie(o.mesh, o.albedoTex, o.roughTex, o.normalTex, o.heightTex, o.emissiveTex,
+                    o.aoTex, o.roughness, o.metallic, o.uvScale, o.normalStrength, o.heightScale,
+                    o.aoStrength, o.emissiveR, o.emissiveG, o.emissiveB, o.pbr, o.triplanar,
+                    o.doubleSided, o.flipped, o.isWater, o.packedMr);
 }
 
 Renderer::Renderer(GlFunctions &api)
@@ -68,6 +89,15 @@ Renderer::Renderer(GlFunctions &api)
     gl.BindBuffer(UniformBuffer, frameUbo);
     gl.BufferData(UniformBuffer, sizeof(FrameBlock), nullptr, StreamDraw);
     gl.BindBufferBase(UniformBuffer, 0, frameUbo);
+
+    gl.GenBuffers(1, &boneUbo);
+    gl.BindBuffer(UniformBuffer, boneUbo);
+    std::vector<float> identityBones(Skeleton::maxBones * 16, 0.f);
+    for (std::size_t i = 0; i < Skeleton::maxBones; ++i)
+        identityBones[i * 16 + 0] = identityBones[i * 16 + 5] = identityBones[i * 16 + 10] =
+            identityBones[i * 16 + 15] = 1.f;
+    gl.BufferData(UniformBuffer, std::ptrdiff_t(boneUboBytes), identityBones.data(), StreamDraw);
+    gl.BindBufferBase(UniformBuffer, 1, boneUbo);
     gl.BindBuffer(UniformBuffer, 0);
 
     gl.GenBuffers(1, &instanceVbo);
@@ -87,6 +117,8 @@ Renderer::Renderer(GlFunctions &api)
 Renderer::~Renderer() {
     if (frameUbo)
         gl.DeleteBuffers(1, &frameUbo);
+    if (boneUbo)
+        gl.DeleteBuffers(1, &boneUbo);
     if (instanceVbo)
         gl.DeleteBuffers(1, &instanceVbo);
 }
@@ -94,6 +126,8 @@ Renderer::~Renderer() {
 void Renderer::resolveLocs() {
     scene.bindUniformBlock("FrameBlock", 0);
     depthOnly.bindUniformBlock("FrameBlock", 0);
+    scene.bindUniformBlock("BoneBlock", 1);
+    depthOnly.bindUniformBlock("BoneBlock", 1);
 
     // Bind static sampler units once at shader initialization.
     scene.use();
@@ -105,23 +139,33 @@ void Renderer::resolveLocs() {
     scene.integer("skyEnv", 5);
     scene.integer("localEnv", 6);
     scene.integer("planarTex", 7);
+    scene.integer("normalMap", 8);
+    scene.integer("heightMap", 9);
+    scene.integer("emissiveMap", 10);
+    scene.integer("aoMap", 11);
 
     sceneLocs = {
-        scene.uniformLocation("offset"),          scene.uniformLocation("col0"),
-        scene.uniformLocation("col1"),            scene.uniformLocation("col2"),
-        scene.uniformLocation("worldOriginMod"),  scene.uniformLocation("tint"),
-        scene.uniformLocation("emission"),        scene.uniformLocation("localProbeBlend"),
-        scene.uniformLocation("depthPass"),       scene.uniformLocation("instanced"),
-        scene.uniformLocation("roughness"),       scene.uniformLocation("metallic"),
-        scene.uniformLocation("uvScale"),         scene.uniformLocation("pbrEnabled"),
-        scene.uniformLocation("terrainMode"),     scene.uniformLocation("useTriplanar"),
-        scene.uniformLocation("hasAlbedoMap"),    scene.uniformLocation("hasRoughnessMap"),
-        scene.uniformLocation("hasUv"),           scene.uniformLocation("planarWater"),
+        scene.uniformLocation("offset"),         scene.uniformLocation("col0"),
+        scene.uniformLocation("col1"),           scene.uniformLocation("col2"),
+        scene.uniformLocation("worldOriginMod"), scene.uniformLocation("tint"),
+        scene.uniformLocation("emission"),       scene.uniformLocation("localProbeBlend"),
+        scene.uniformLocation("depthPass"),      scene.uniformLocation("instanced"),
+        scene.uniformLocation("skinned"),        scene.uniformLocation("roughness"),
+        scene.uniformLocation("metallic"),       scene.uniformLocation("uvScale"),
+        scene.uniformLocation("normalStrength"), scene.uniformLocation("heightScale"),
+        scene.uniformLocation("aoStrength"),     scene.uniformLocation("emissiveColor"),
+        scene.uniformLocation("pbrEnabled"),     scene.uniformLocation("terrainMode"),
+        scene.uniformLocation("useTriplanar"),   scene.uniformLocation("hasAlbedoMap"),
+        scene.uniformLocation("hasRoughnessMap"), scene.uniformLocation("hasUv"),
+        scene.uniformLocation("planarWater"),    scene.uniformLocation("hasNormalMap"),
+        scene.uniformLocation("hasHeightMap"),   scene.uniformLocation("hasEmissiveMap"),
+        scene.uniformLocation("hasAoMap"),       scene.uniformLocation("packedMr"),
     };
     depthLocs = {
         depthOnly.uniformLocation("offset"),    depthOnly.uniformLocation("col0"),
         depthOnly.uniformLocation("col1"),      depthOnly.uniformLocation("col2"),
         depthOnly.uniformLocation("depthPass"), depthOnly.uniformLocation("instanced"),
+        depthOnly.uniformLocation("skinned"),
     };
     skyLocs = {
         sky.uniformLocation("forward"),      sky.uniformLocation("right"),
@@ -155,12 +199,64 @@ void Renderer::upload(Coord c, const Mesh &mesh) {
     tiles.try_emplace(c, gl).first->second.uploadWelded(mesh);
 }
 void Renderer::release(Coord c) { tiles.erase(c); }
-GpuMesh &Renderer::ensureAsset(const MeshAsset &asset) {
-    auto [it, fresh] = assets.try_emplace(asset, gl);
-    if (fresh)
-        it->second.uploadWelded(*asset);
+GpuMesh &Renderer::ensureAsset(const MeshAsset &asset, const UvAsset &uvs,
+                               const SkinDataPtr &skin) {
+    AssetKey key{asset, uvs, skin};
+    auto [it, fresh] = assets.try_emplace(key, gl);
+    if (fresh) {
+        std::span<const float> uvSpan;
+        if (uvs)
+            uvSpan = *uvs;
+        it->second.uploadWelded(*asset, uvSpan, skin.get());
+    }
     return it->second;
 }
+
+Renderer::BatchKey Renderer::buildBatchKey(GpuMesh &gpu, const MaterialAsset *mat, bool allowPbr,
+                                           bool doubleSided, bool flipped, bool skipTextures) {
+    BatchKey key;
+    key.mesh = &gpu;
+    key.roughness = mat ? mat->roughness : .85f;
+    key.metallic = mat ? mat->metallic : 0.f;
+    key.uvScale = mat ? mat->uvScale : 1.f;
+    key.normalStrength = mat ? mat->normalStrength : 1.f;
+    key.heightScale = mat ? mat->heightScale : 0.f;
+    key.aoStrength = mat ? mat->aoStrength : 1.f;
+    if (mat) {
+        key.emissiveR = float(mat->emissiveColor.x);
+        key.emissiveG = float(mat->emissiveColor.y);
+        key.emissiveB = float(mat->emissiveColor.z);
+    }
+    key.pbr = allowPbr || mat != nullptr;
+    key.triplanar = mat ? mat->triplanar : false;
+    key.doubleSided = doubleSided || (mat && mat->doubleSided);
+    key.flipped = flipped;
+    key.isWater = mat && mat->planarReflection;
+    key.packedMr = mat && mat->metallicRoughnessPacked;
+    if (mat && !skipTextures) {
+        key.albedoTex = mat->customAlbedo
+                            ? textures.get(mat->customAlbedo)
+                            : (mat->texture != ProceduralTexture::None
+                                   ? textures.get(mat->texture, terrainSeed)
+                                   : 0);
+        key.roughTex = mat->customRoughness ? textures.get(mat->customRoughness) : 0;
+        key.normalTex = mat->customNormal
+                            ? textures.get(mat->customNormal)
+                            : ((mat->proceduralRelief && mat->texture != ProceduralTexture::None)
+                                   ? textures.getNormal(mat->texture, terrainSeed)
+                                   : 0);
+        key.heightTex = mat->customHeight
+                            ? textures.get(mat->customHeight)
+                            : ((mat->proceduralRelief && mat->heightScale > 0.f &&
+                                mat->texture != ProceduralTexture::None)
+                                   ? textures.getHeight(mat->texture, terrainSeed)
+                                   : 0);
+        key.emissiveTex = mat->customEmissive ? textures.get(mat->customEmissive) : 0;
+        key.aoTex = mat->customAo ? textures.get(mat->customAo) : 0;
+    }
+    return key;
+}
+
 void Renderer::uploadInstances(std::span<const InstanceGpu> data) {
     if (data.empty())
         return;
@@ -176,8 +272,8 @@ void Renderer::uploadInstances(std::span<const InstanceGpu> data) {
     gl.BufferSubData(ArrayBuffer, 0, std::ptrdiff_t(bytes), data.data());
 }
 std::size_t Renderer::auxTargetBytes() const {
-    std::size_t total =
-        shadowMap.bytes() + skyProbe.bytes() + planarTarget.bytes() + instanceVboCapacity;
+    std::size_t total = shadowMap.bytes() + skyProbe.bytes() + planarTarget.bytes() +
+                        instanceVboCapacity + boneUboBytes;
     for (auto &[_, probe] : localProbes)
         total += probe->bytes();
     return total;
@@ -238,6 +334,7 @@ void Renderer::populateLights(FrameBlock &blk, const Camera &cam, Vec3 forward,
 
 void Renderer::extractFrame(const Camera &cam, const Scene *entities, bool allowPbr) {
     frameItems.clear();
+    skinnedItems.clear();
     if (!entities) {
         instancedCaches.clear();
         return;
@@ -262,47 +359,57 @@ void Renderer::extractFrame(const Camera &cam, const Scene *entities, bool allow
             Vec3 rel = wt.position - cam.position;
             double distSq = dot(rel, rel);
             double dist = std::sqrt(distSq);
-            const auto &meshAsset = m.lods.empty() ? m.asset : m.selectLod(dist);
-            GpuMesh &gpu = ensureAsset(meshAsset);
+            auto [meshAsset, uvAsset] = m.lods.empty() ? std::pair<const MeshAsset &, const UvAsset &>{m.asset, m.uvs}
+                                                       : m.selectLod(dist);
+            const bool isSkinned = e->skinnedMesh && e->skinnedMesh->skeleton && m.skin &&
+                                   m.skin->validFor(meshAsset->size());
+            GpuMesh &gpu = ensureAsset(meshAsset, uvAsset, isSkinned ? m.skin : SkinDataPtr{});
             const MaterialAsset *mat = m.material.get();
-            bool usePbr = allowPbr || mat != nullptr;
-            bool isWater = mat && mat->planarReflection;
-            bool doubleSided = m.doubleSided || (mat && mat->doubleSided);
-            bool flipped = wt.determinant() < 0.;
-            GLuint albedoId = 0, roughId = 0;
-            if (mat) {
-                albedoId = mat->customAlbedo
-                               ? textures.get(mat->customAlbedo)
-                               : (mat->texture != ProceduralTexture::None
-                                      ? textures.get(mat->texture, terrainSeed)
-                                      : 0);
-                roughId = mat->customRoughness ? textures.get(mat->customRoughness) : 0;
-            }
-            BatchKey key;
-            key.mesh = &gpu;
-            key.albedoTex = albedoId;
-            key.roughTex = roughId;
-            key.roughness = mat ? mat->roughness : .85f;
-            key.metallic = mat ? mat->metallic : 0.f;
-            key.uvScale = mat ? mat->uvScale : 1.f;
-            key.pbr = usePbr;
-            key.triplanar = mat ? mat->triplanar : false;
-            key.doubleSided = doubleSided;
-            key.flipped = flipped;
-            key.isWater = isWater;
+            BatchKey key = buildBatchKey(gpu, mat, allowPbr, m.doubleSided, wt.determinant() < 0.);
 
             Vec3 tint = mat ? Vec3{m.tint.x * mat->baseColor.x, m.tint.y * mat->baseColor.y,
                                    m.tint.z * mat->baseColor.z}
                             : m.tint;
             float emission = m.emission + (mat ? mat->emission : 0.f);
             double boundRadius = double(gpu.boundingRadius()) * wt.maxAxisScale();
-            frameItems.push_back({key, wt, tint, emission, boundRadius, distSq, m.maxDrawDistance,
-                                  m.shadowMaxDistance, m.castsShadow});
+            ExtractedItem extracted{key, wt, tint, emission, boundRadius, distSq, m.maxDrawDistance,
+                                    m.shadowMaxDistance, m.castsShadow};
+            if (isSkinned) {
+                SkinnedItem sk;
+                sk.item = std::move(extracted);
+                const auto &smc = *e->skinnedMesh;
+                const auto &bones = smc.skeleton->bones;
+                std::size_t nBones = std::min<std::size_t>(bones.size(), Skeleton::maxBones);
+                sk.boneFloats.resize(nBones * 16);
+                if (!smc.boneEntities.empty()) {
+                    Mat4 invMesh = wt.toMat4().inverseAffine();
+                    for (std::size_t b = 0; b < nBones; ++b) {
+                        Mat4 mBone = Mat4::identity();
+                        if (b < smc.boneEntities.size() && smc.boneEntities[b] != 0) {
+                            if (auto *be = entities->find(smc.boneEntities[b])) {
+                                Mat4 bw = entities->worldTransform(*be, interp).toMat4();
+                                mBone = invMesh * bw * bones[b].inverseBind;
+                            }
+                        }
+                        mBone.toFloat(sk.boneFloats.data() + b * 16);
+                    }
+                } else {
+                    for (std::size_t b = 0; b < nBones; ++b) {
+                        const Mat4 &mBone = (b < smc.palette.size()) ? smc.palette[b] : Mat4::identity();
+                        mBone.toFloat(sk.boneFloats.data() + b * 16);
+                    }
+                }
+                // Generous bounding radius for animated limbs so frustum culling never clips arms.
+                sk.item.boundRadius *= 1.75;
+                skinnedItems.push_back(std::move(sk));
+            } else {
+                frameItems.push_back(std::move(extracted));
+            }
         }
         if (e->instancedMesh && e->instancedMesh->visible && e->instancedMesh->asset &&
             !e->instancedMesh->instances.empty()) {
             auto &im = *e->instancedMesh;
-            GpuMesh &gpu = ensureAsset(im.asset);
+            GpuMesh &gpu = ensureAsset(im.asset, im.uvs);
             WorldTransform parentWt = entities->worldTransform(*e, interp);
             auto &cache = instancedCaches[e->id];
             bool parentMoved = !cache.initialized ||
@@ -331,7 +438,6 @@ void Renderer::extractFrame(const Camera &cam, const Scene *entities, bool allow
                     cache.items.push_back({wt, t, inst.emission + matEm,
                                            localR * wt.maxAxisScale(), wt.determinant() < 0.});
                 }
-                // Build 64-instance bounding clusters for fast hierarchical frustum culling.
                 cache.clusters.clear();
                 constexpr std::size_t clusterSize = 64;
                 for (std::size_t start = 0; start < cache.items.size(); start += clusterSize) {
@@ -437,7 +543,7 @@ void Renderer::renderView(const Camera &cam, std::span<const RigidBody> bodies, 
                           double aspect, int radius, bool wire, const Scene *entities) {
     const auto &lighting = entities ? entities->lighting : defaultLighting;
     const auto &lens = entities ? entities->rig.projection : defaultProjection;
-    std::erase_if(assets, [](const auto &entry) { return entry.first.use_count() == 1; });
+    std::erase_if(assets, [](const auto &entry) { return entry.first.mesh.use_count() == 1; });
     textures.prune();
 
     const auto sun = unit(lighting.sunDirection);
@@ -446,7 +552,7 @@ void Renderer::renderView(const Camera &cam, std::span<const RigidBody> bodies, 
     skyProbe.updateSky(sky, skyTriangle, sun, sunlight, lighting.horizonColor * daylight,
                        lighting.zenithColor * daylight);
 
-    // Single-pass extraction: compute cached world transforms, LODs and bounds ONCE per frame.
+    // Single-pass extraction: compute cached world transforms, LODs, skin palettes & bounds ONCE.
     extractFrame(cam, entities, linearOutput);
 
     updateLocalProbes(entities, bodies, radius);
@@ -532,8 +638,9 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
     populateLights(blk, cam, forward, entities);
 
     gl.BindBufferBase(UniformBuffer, 0, frameUbo);
+    gl.BindBufferBase(UniformBuffer, 1, boneUbo);
 
-    // 1. Shadow pass (1 or 2 stabilized cascades, instanced & back-face culled).
+    // 1. Shadow pass (1 or 2 stabilized cascades, instanced, skinned & back-face culled).
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
@@ -544,6 +651,7 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
         glGetIntegerv(DrawFramebufferBinding, &target);
         depthOnly.use();
         gl.Uniform1i(depthLocs.depthPass, 1);
+        gl.Uniform1i(depthLocs.skinned, 0);
 
         FrameBlock shadowBlk = blk;
         shadowBlk.clipPlane[0] = shadowBlk.clipPlane[1] = shadowBlk.clipPlane[2] = 0.f;
@@ -581,6 +689,7 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         depthOnly.use();
         gl.Uniform1i(depthLocs.depthPass, 2);
+        gl.Uniform1i(depthLocs.skinned, 0);
         drawGeometry(cam, bodies, entities, 2, nullptr, &frustum, skipPlanar, false, false, nullptr,
                      {}, 0, 0);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -588,9 +697,10 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
         glDepthMask(GL_FALSE);
     }
 
-    // 3. Main opaque PBR pass (front-to-back, auto-instanced, frustum + back-face culled).
+    // 3. Main opaque PBR pass (front-to-back, auto-instanced, 6-channel PBR + GPU skinning).
     scene.use();
     gl.Uniform1i(sceneLocs.depthPass, 0);
+    gl.Uniform1i(sceneLocs.skinned, 0);
     shadowMap.sample(0, Texture0);
     shadowMap.sample(cascadeCount > 1 ? 1 : 0, Texture0 + 1);
     for (GLenum u = 2; u <= 4; ++u) {
@@ -628,6 +738,15 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
     glBindTexture(GL_TEXTURE_2D,
                   (!skipPlanar && hasPlanarImage) ? planarTarget.colorTexture()
                                                   : textures.whiteTexture());
+    // Bind safe fallback 2D textures on units 8..11 so macOS Metal-GL never warns on unused units.
+    gl.ActiveTexture(Texture0 + 8);
+    glBindTexture(GL_TEXTURE_2D, textures.flatNormalTexture());
+    gl.ActiveTexture(Texture0 + 9);
+    glBindTexture(GL_TEXTURE_2D, textures.whiteTexture());
+    gl.ActiveTexture(Texture0 + 10);
+    glBindTexture(GL_TEXTURE_2D, textures.blackTexture());
+    gl.ActiveTexture(Texture0 + 11);
+    glBindTexture(GL_TEXTURE_2D, textures.whiteTexture());
 
     if (wire)
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
@@ -678,12 +797,13 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
     const GLint locCol1 = depthPass ? depthLocs.col1 : sceneLocs.col1;
     const GLint locCol2 = depthPass ? depthLocs.col2 : sceneLocs.col2;
     const GLint locInst = depthPass ? depthLocs.instanced : sceneLocs.instanced;
+    const GLint locSkin = depthPass ? depthLocs.skinned : sceneLocs.skinned;
 
     auto visibleInShadow = [&](Vec3 relPos, double boundRadius) {
         if (!cullBasis)
             return true;
-        // Skip tiny distant casters covering less than ~1.5 shadow texels in wide cascades.
-        if (cullBasis->range > 24. && boundRadius < cullBasis->range * (1.5 / double(shadowMap.resolution())))
+        if (cullBasis->range > 24. &&
+            boundRadius < cullBasis->range * (1.5 / double(shadowMap.resolution())))
             return false;
         double pad = boundRadius / cullBasis->range;
         double lx = dot(relPos, cullBasis->x) + cullBasis->snap.x;
@@ -692,7 +812,6 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         return std::abs(lx) <= 1. + pad && std::abs(ly) <= 1. + pad && std::abs(lz) <= 1. + pad;
     };
 
-    // Lightweight cull/winding state cache to avoid redundant GL state calls.
     bool cullOn = true, frontCw = false;
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
@@ -724,9 +843,98 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         }
     };
 
+    // State cache for 6-channel PBR material uniforms & bound textures across batches/skinned items.
+    GLuint boundTex2 = 0, boundTex3 = 0, boundTex8 = 0, boundTex9 = 0, boundTex10 = 0,
+           boundTex11 = 0;
+    bool matBound = false;
+    BatchKey lastKey{};
+    auto bindMaterial = [&](const BatchKey &k) {
+        if (depthPass)
+            return;
+        bool matChanged = !matBound || k.albedoTex != lastKey.albedoTex ||
+                          k.roughTex != lastKey.roughTex || k.normalTex != lastKey.normalTex ||
+                          k.heightTex != lastKey.heightTex || k.emissiveTex != lastKey.emissiveTex ||
+                          k.aoTex != lastKey.aoTex || k.roughness != lastKey.roughness ||
+                          k.metallic != lastKey.metallic || k.uvScale != lastKey.uvScale ||
+                          k.normalStrength != lastKey.normalStrength ||
+                          k.heightScale != lastKey.heightScale ||
+                          k.aoStrength != lastKey.aoStrength || k.emissiveR != lastKey.emissiveR ||
+                          k.emissiveG != lastKey.emissiveG || k.emissiveB != lastKey.emissiveB ||
+                          k.pbr != lastKey.pbr || k.triplanar != lastKey.triplanar ||
+                          k.isWater != lastKey.isWater || k.packedMr != lastKey.packedMr;
+        if (matChanged) {
+            gl.Uniform1i(sceneLocs.pbrEnabled, k.pbr ? 1 : 0);
+            gl.Uniform1f(sceneLocs.roughness, k.roughness);
+            gl.Uniform1f(sceneLocs.metallic, k.metallic);
+            gl.Uniform1f(sceneLocs.uvScale, k.uvScale);
+            gl.Uniform1f(sceneLocs.normalStrength, k.normalStrength);
+            gl.Uniform1f(sceneLocs.heightScale, k.heightScale);
+            gl.Uniform1f(sceneLocs.aoStrength, k.aoStrength);
+            gl.Uniform3f(sceneLocs.emissiveColor, k.emissiveR, k.emissiveG, k.emissiveB);
+            gl.Uniform1i(sceneLocs.useTriplanar, k.triplanar ? 1 : 0);
+            gl.Uniform1i(sceneLocs.hasAlbedoMap, k.albedoTex ? 1 : 0);
+            gl.Uniform1i(sceneLocs.hasRoughnessMap, k.roughTex ? 1 : 0);
+            gl.Uniform1i(sceneLocs.hasNormalMap, k.normalTex ? 1 : 0);
+            gl.Uniform1i(sceneLocs.hasHeightMap, k.heightTex ? 1 : 0);
+            gl.Uniform1i(sceneLocs.hasEmissiveMap, k.emissiveTex ? 1 : 0);
+            gl.Uniform1i(sceneLocs.hasAoMap, k.aoTex ? 1 : 0);
+            gl.Uniform1i(sceneLocs.packedMr, k.packedMr ? 1 : 0);
+            gl.Uniform1i(sceneLocs.planarWater,
+                         (!skipPlanar && k.isWater && hasPlanarImage) ? 1 : 0);
+            if (k.albedoTex && k.albedoTex != boundTex2) {
+                gl.ActiveTexture(Texture0 + 2);
+                glBindTexture(GL_TEXTURE_2D, k.albedoTex);
+                boundTex2 = k.albedoTex;
+            }
+            if (k.roughTex && k.roughTex != boundTex3) {
+                gl.ActiveTexture(Texture0 + 3);
+                glBindTexture(GL_TEXTURE_2D, k.roughTex);
+                boundTex3 = k.roughTex;
+            }
+            if (k.normalTex && k.normalTex != boundTex8) {
+                gl.ActiveTexture(Texture0 + 8);
+                glBindTexture(GL_TEXTURE_2D, k.normalTex);
+                boundTex8 = k.normalTex;
+            }
+            if (k.heightTex && k.heightTex != boundTex9) {
+                gl.ActiveTexture(Texture0 + 9);
+                glBindTexture(GL_TEXTURE_2D, k.heightTex);
+                boundTex9 = k.heightTex;
+            }
+            if (k.emissiveTex && k.emissiveTex != boundTex10) {
+                gl.ActiveTexture(Texture0 + 10);
+                glBindTexture(GL_TEXTURE_2D, k.emissiveTex);
+                boundTex10 = k.emissiveTex;
+            }
+            if (k.aoTex && k.aoTex != boundTex11) {
+                gl.ActiveTexture(Texture0 + 11);
+                glBindTexture(GL_TEXTURE_2D, k.aoTex);
+                boundTex11 = k.aoTex;
+            }
+            lastKey = k;
+            matBound = true;
+        }
+        gl.Uniform1i(sceneLocs.hasUv, k.mesh->hasUvs() ? 1 : 0);
+    };
+
+    auto resetExtraMapFlags = [&]() {
+        if (depthPass)
+            return;
+        gl.Uniform1i(sceneLocs.hasNormalMap, 0);
+        gl.Uniform1i(sceneLocs.hasHeightMap, 0);
+        gl.Uniform1i(sceneLocs.hasEmissiveMap, 0);
+        gl.Uniform1i(sceneLocs.hasAoMap, 0);
+        gl.Uniform1i(sceneLocs.packedMr, 0);
+        gl.Uniform1f(sceneLocs.normalStrength, 1.f);
+        gl.Uniform1f(sceneLocs.heightScale, 0.f);
+        gl.Uniform1f(sceneLocs.aoStrength, 1.f);
+        gl.Uniform3f(sceneLocs.emissiveColor, 1.f, 1.f, 1.f);
+    };
+
     // 1. Streamed procedural terrain chunks (frustum-culled and sorted front-to-back).
     if (!tiles.empty()) {
         gl.Uniform1i(locInst, 0);
+        gl.Uniform1i(locSkin, 0);
         gl.Uniform3f(locCol0, 1.f, 0.f, 0.f);
         gl.Uniform3f(locCol1, 0.f, 1.f, 0.f);
         gl.Uniform3f(locCol2, 0.f, 0.f, 1.f);
@@ -744,6 +952,7 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
             gl.Uniform1f(sceneLocs.roughness, .88f);
             gl.Uniform1f(sceneLocs.metallic, 0.f);
             gl.Uniform1f(sceneLocs.uvScale, .22f);
+            resetExtraMapFlags();
             if (forcePbr) {
                 gl.ActiveTexture(Texture0 + 2);
                 glBindTexture(GL_TEXTURE_2D, textures.get(ProceduralTexture::Grass, terrainSeed));
@@ -753,11 +962,13 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
                 gl.ActiveTexture(Texture0 + 4);
                 glBindTexture(GL_TEXTURE_2D,
                               textures.get(ProceduralTexture::DirtRoad, terrainSeed));
+                boundTex2 = boundTex3 = 0;
             }
         }
         visibleChunks.clear();
         const double chunkRadius = double(Side) * 1.3;
-        const double chunkMinY = double(Bottom) - 2., chunkMaxY = double(Bottom + Levels * Step) + 12.;
+        const double chunkMinY = double(Bottom) - 2.,
+                     chunkMaxY = double(Bottom + Levels * Step) + 12.;
         for (auto &[coord, mesh] : tiles) {
             Vec3 worldOrigin = origin(coord);
             Vec3 rel = worldOrigin - cam.position;
@@ -797,6 +1008,7 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
     // 2. Standalone RigidBody debug shapes.
     if (bodies.size() > 1) {
         gl.Uniform1i(locInst, 0);
+        gl.Uniform1i(locSkin, 0);
         if (!depthPass) {
             gl.Uniform3f(sceneLocs.tint, 1.f, 1.f, 1.f);
             gl.Uniform1f(sceneLocs.emission, 0.f);
@@ -810,6 +1022,7 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
             gl.Uniform1i(sceneLocs.planarWater, 0);
             gl.Uniform1f(sceneLocs.roughness, .75f);
             gl.Uniform1f(sceneLocs.metallic, 0.f);
+            resetExtraMapFlags();
         }
         setCullState(false, false);
         for (size_t i = 1; i < bodies.size(); ++i) {
@@ -835,7 +1048,7 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         }
     }
 
-    // 3. Auto-instanced scene entities + explicit InstancedMeshComponent batches.
+    // 3. Auto-instanced scene entities + explicit InstancedMeshComponent + GPU-skinned meshes.
     if (!entities)
         return;
 
@@ -860,12 +1073,14 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
             continue;
         Vec3 rel = item.world.position - cam.position;
         if (depthMode == 1) {
-            if (item.shadowMaxDist > 0.f && item.distSq > double(item.shadowMaxDist) * item.shadowMaxDist)
+            if (item.shadowMaxDist > 0.f &&
+                item.distSq > double(item.shadowMaxDist) * item.shadowMaxDist)
                 continue;
             if (!visibleInShadow(rel, item.boundRadius))
                 continue;
         } else {
-            if (item.maxDrawDist > 0.f && item.distSq > double(item.maxDrawDist) * item.maxDrawDist) {
+            if (item.maxDrawDist > 0.f &&
+                item.distSq > double(item.maxDrawDist) * item.maxDrawDist) {
                 if (stats && recordStats && !depthPass)
                     ++stats->culledEntities;
                 continue;
@@ -883,7 +1098,6 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
     std::sort(visibleIndices.begin(), visibleIndices.end(), [&](std::size_t a, std::size_t b) {
         const auto &ia = frameItems[a], &ib = frameItems[b];
         if (depthPass) {
-            // Shadow/depth passes only care about mesh, doubleSided & winding (fewer batches!).
             auto ta = std::tie(ia.key.mesh, ia.key.doubleSided, ia.key.flipped);
             auto tb = std::tie(ib.key.mesh, ib.key.doubleSided, ib.key.flipped);
             if (ta != tb)
@@ -911,7 +1125,6 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         instanceScratch.push_back(gpu);
     };
 
-    // Pack regular entities into draw batches.
     for (std::size_t idx = 0; idx < visibleIndices.size();) {
         const auto &first = frameItems[visibleIndices[idx]];
         std::size_t batchStart = instanceScratch.size();
@@ -919,22 +1132,22 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         std::size_t j = idx;
         while (j < visibleIndices.size()) {
             const auto &cur = frameItems[visibleIndices[j]];
-            bool same = depthPass
-                            ? (cur.key.mesh == first.key.mesh &&
-                               cur.key.doubleSided == first.key.doubleSided &&
-                               cur.key.flipped == first.key.flipped)
-                            : (cur.key == first.key);
+            bool same = depthPass ? (cur.key.mesh == first.key.mesh &&
+                                     cur.key.doubleSided == first.key.doubleSided &&
+                                     cur.key.flipped == first.key.flipped)
+                                  : (cur.key == first.key);
             if (!same)
                 break;
             appendInstance(cur.world, cur.tint, cur.emission);
             minDistSq = std::min(minDistSq, cur.distSq);
             ++j;
         }
-        batchScratch.push_back({first.key, batchStart, instanceScratch.size() - batchStart, minDistSq});
+        batchScratch.push_back(
+            {first.key, batchStart, instanceScratch.size() - batchStart, minDistSq});
         idx = j;
     }
 
-    // Pack explicit InstancedMeshComponent batches with 64-instance cluster culling!
+    // Pack explicit InstancedMeshComponent batches with 64-instance cluster culling.
     for (auto &[id, cache] : instancedCaches) {
         auto *e = entities->find(id);
         if (!e || !e->instancedMesh || !e->instancedMesh->visible || !e->instancedMesh->asset)
@@ -946,25 +1159,8 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         bool isWater = mat && mat->planarReflection;
         if (skipPlanar && isWater)
             continue;
-        GpuMesh &gpu = ensureAsset(im.asset);
-        BatchKey key;
-        key.mesh = &gpu;
-        key.roughness = mat ? mat->roughness : .85f;
-        key.metallic = mat ? mat->metallic : 0.f;
-        key.uvScale = mat ? mat->uvScale : 1.f;
-        key.pbr = forcePbr || mat != nullptr;
-        key.triplanar = mat ? mat->triplanar : false;
-        key.doubleSided = im.doubleSided || (mat && mat->doubleSided);
-        key.flipped = false;
-        key.isWater = isWater;
-        if (mat && !depthPass) {
-            key.albedoTex = mat->customAlbedo
-                                ? textures.get(mat->customAlbedo)
-                                : (mat->texture != ProceduralTexture::None
-                                       ? textures.get(mat->texture, terrainSeed)
-                                       : 0);
-            key.roughTex = mat->customRoughness ? textures.get(mat->customRoughness) : 0;
-        }
+        GpuMesh &gpu = ensureAsset(im.asset, im.uvs);
+        BatchKey key = buildBatchKey(gpu, mat, forcePbr, im.doubleSided, false, depthPass);
         double maxDistSq =
             (depthMode == 1 ? double(im.shadowMaxDistance) : double(im.maxDrawDistance));
         maxDistSq *= maxDistSq;
@@ -1007,68 +1203,90 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
                 {key, batchStart, instanceScratch.size() - batchStart, minDistSq});
     }
 
-    if (batchScratch.empty())
-        return;
-
-    // Sort batches front-to-back in the color pass to maximize hardware Early-Z rejection.
-    if (!depthPass && batchScratch.size() > 1) {
-        std::sort(batchScratch.begin(), batchScratch.end(),
-                  [](const DrawBatch &a, const DrawBatch &b) { return a.minDistSq < b.minDistSq; });
-    }
-
-    // Single orphaned upload of every visible instance for this pass.
-    uploadInstances(instanceScratch);
-    gl.Uniform1i(locInst, 1);
-
-    // Track material & texture state across batches to avoid redundant driver calls.
-    GLuint boundTex2 = 0, boundTex3 = 0;
-    bool matBound = false;
-    BatchKey lastKey{};
     if (!depthPass)
         gl.Uniform1i(sceneLocs.terrainMode, 0);
 
-    for (const auto &batch : batchScratch) {
-        setCullState(batch.key.doubleSided, batch.key.flipped);
-        if (!depthPass) {
-            bool matChanged = !matBound || batch.key.albedoTex != lastKey.albedoTex ||
-                              batch.key.roughTex != lastKey.roughTex ||
-                              batch.key.roughness != lastKey.roughness ||
-                              batch.key.metallic != lastKey.metallic ||
-                              batch.key.uvScale != lastKey.uvScale ||
-                              batch.key.pbr != lastKey.pbr ||
-                              batch.key.triplanar != lastKey.triplanar ||
-                              batch.key.isWater != lastKey.isWater;
-            if (matChanged) {
-                gl.Uniform1i(sceneLocs.pbrEnabled, batch.key.pbr ? 1 : 0);
-                gl.Uniform1f(sceneLocs.roughness, batch.key.roughness);
-                gl.Uniform1f(sceneLocs.metallic, batch.key.metallic);
-                gl.Uniform1f(sceneLocs.uvScale, batch.key.uvScale);
-                gl.Uniform1i(sceneLocs.useTriplanar, batch.key.triplanar ? 1 : 0);
-                gl.Uniform1i(sceneLocs.hasAlbedoMap, batch.key.albedoTex ? 1 : 0);
-                gl.Uniform1i(sceneLocs.hasRoughnessMap, batch.key.roughTex ? 1 : 0);
-                gl.Uniform1i(sceneLocs.planarWater,
-                             (!skipPlanar && batch.key.isWater && hasPlanarImage) ? 1 : 0);
-                if (batch.key.albedoTex && batch.key.albedoTex != boundTex2) {
-                    gl.ActiveTexture(Texture0 + 2);
-                    glBindTexture(GL_TEXTURE_2D, batch.key.albedoTex);
-                    boundTex2 = batch.key.albedoTex;
-                }
-                if (batch.key.roughTex && batch.key.roughTex != boundTex3) {
-                    gl.ActiveTexture(Texture0 + 3);
-                    glBindTexture(GL_TEXTURE_2D, batch.key.roughTex);
-                    boundTex3 = batch.key.roughTex;
-                }
-                lastKey = batch.key;
-                matBound = true;
-            }
-            gl.Uniform1i(sceneLocs.hasUv, batch.key.mesh->hasUvs() ? 1 : 0);
+    // Draw instanced non-skinned batches front-to-back.
+    if (!batchScratch.empty()) {
+        if (!depthPass && batchScratch.size() > 1) {
+            std::sort(batchScratch.begin(), batchScratch.end(),
+                      [](const DrawBatch &a, const DrawBatch &b) {
+                          return a.minDistSq < b.minDistSq;
+                      });
         }
-        batch.key.mesh->bindInstanceRange(instanceVbo, batch.start * sizeof(InstanceGpu),
-                                          sizeof(InstanceGpu));
-        batch.key.mesh->drawInstanced(GLsizei(batch.count));
-        recordDraw(*batch.key.mesh, unsigned(batch.count));
-        if (stats && recordStats && !depthPass)
-            ++stats->instancedBatches;
+        uploadInstances(instanceScratch);
+        gl.Uniform1i(locInst, 1);
+        gl.Uniform1i(locSkin, 0);
+
+        for (const auto &batch : batchScratch) {
+            setCullState(batch.key.doubleSided, batch.key.flipped);
+            bindMaterial(batch.key);
+            batch.key.mesh->bindInstanceRange(instanceVbo, batch.start * sizeof(InstanceGpu),
+                                              sizeof(InstanceGpu));
+            batch.key.mesh->drawInstanced(GLsizei(batch.count));
+            recordDraw(*batch.key.mesh, unsigned(batch.count));
+            if (stats && recordStats && !depthPass)
+                ++stats->instancedBatches;
+        }
+    }
+
+    // 4. Draw GPU-skinned meshes (shadow pass, depth pre-pass, and main PBR pass).
+    if (!skinnedItems.empty()) {
+        gl.Uniform1i(locInst, 0);
+        gl.Uniform1i(locSkin, 1);
+        for (const auto &sk : skinnedItems) {
+            const auto &item = sk.item;
+            if (depthMode == 1 && !item.castsShadow)
+                continue;
+            if (skipPlanar && item.key.isWater)
+                continue;
+            Vec3 rel = item.world.position - cam.position;
+            if (depthMode == 1) {
+                if (item.shadowMaxDist > 0.f &&
+                    item.distSq > double(item.shadowMaxDist) * item.shadowMaxDist)
+                    continue;
+                if (!visibleInShadow(rel, item.boundRadius))
+                    continue;
+            } else {
+                if (item.maxDrawDist > 0.f &&
+                    item.distSq > double(item.maxDrawDist) * item.maxDrawDist) {
+                    if (stats && recordStats && !depthPass)
+                        ++stats->culledEntities;
+                    continue;
+                }
+                if (frustum && !frustum->containsSphere(rel, item.boundRadius)) {
+                    if (stats && recordStats && !depthPass)
+                        ++stats->culledEntities;
+                    continue;
+                }
+            }
+            if (!sk.boneFloats.empty()) {
+                gl.BindBuffer(UniformBuffer, boneUbo);
+                gl.BufferSubData(UniformBuffer, 0,
+                                 std::ptrdiff_t(sk.boneFloats.size() * sizeof(float)),
+                                 sk.boneFloats.data());
+            }
+            setCullState(item.key.doubleSided, item.key.flipped);
+            bindMaterial(item.key);
+            gl.Uniform3f(locOffset, float(rel.x), float(rel.y), float(rel.z));
+            gl.Uniform3f(locCol0, float(item.world.col0.x), float(item.world.col0.y),
+                         float(item.world.col0.z));
+            gl.Uniform3f(locCol1, float(item.world.col1.x), float(item.world.col1.y),
+                         float(item.world.col1.z));
+            gl.Uniform3f(locCol2, float(item.world.col2.x), float(item.world.col2.y),
+                         float(item.world.col2.z));
+            if (!depthPass) {
+                Vec3 mod = wrapOrigin(item.world.position);
+                gl.Uniform3f(sceneLocs.worldOriginMod, float(mod.x), float(mod.y), float(mod.z));
+                gl.Uniform3f(sceneLocs.tint, float(item.tint.x), float(item.tint.y),
+                             float(item.tint.z));
+                gl.Uniform1f(sceneLocs.emission, item.emission);
+                gl.Uniform1f(sceneLocs.localProbeBlend, computeProbeBlend(item.world.position));
+            }
+            item.key.mesh->draw();
+            recordDraw(*item.key.mesh, 1);
+        }
+        gl.Uniform1i(locSkin, 0);
     }
 }
 } // namespace starta

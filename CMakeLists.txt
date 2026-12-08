@@ -33,10 +33,14 @@ add_library(StartaCore STATIC
     src/player/PlayerState.cpp src/player/FirstPersonController.cpp src/render/Camera.cpp)
 target_sources(StartaCore PRIVATE
     src/scene/Scene.cpp src/scene/ScenePhysics.cpp src/scene/SceneManager.cpp src/scene/Entity.cpp
-    src/scene/TransformComponent.cpp src/scene/ProceduralWorld.cpp src/mesh/PrimitiveFactory.cpp
+    src/scene/TransformComponent.cpp src/scene/ProceduralWorld.cpp src/scene/AnimationPlayer.cpp
+    src/scene/SceneAudio.cpp
+    src/assets/TextureLoader.cpp src/assets/ModelAsset.cpp src/assets/ObjLoader.cpp src/assets/GltfLoader.cpp
+    src/audio/AudioLoader.cpp src/audio/SoundSynth.cpp src/audio/AudioMixer.cpp
+    src/mesh/PrimitiveFactory.cpp
     src/render/CameraRig.cpp src/game/HudCanvas.cpp src/game/CharacterMotor.cpp src/physics/Raycast.cpp)
 target_compile_features(StartaCore PUBLIC cxx_std_20)
-target_include_directories(StartaCore PUBLIC include)
+target_include_directories(StartaCore PUBLIC include PRIVATE third_party)
 target_link_libraries(StartaCore PUBLIC Threads::Threads)
 add_library(StartaEngineLib STATIC src/game/GameHost.cpp src/input/GameWindowInput.cpp src/input/InputHandler.cpp
     src/render/GpuMesh.cpp src/render/ShadowMap.cpp src/render/SkyProbe.cpp src/render/TextureCache.cpp
@@ -45,14 +49,21 @@ add_library(StartaEngineLib STATIC src/game/GameHost.cpp src/input/GameWindowInp
 target_link_libraries(StartaEngineLib PUBLIC StartaCore sfml-window sfml-system OpenGL::GL)
 if(WIN32)
     target_compile_definitions(StartaEngineLib PRIVATE NOMINMAX)
+    target_sources(StartaEngineLib PRIVATE src/audio/AudioDeviceWin.cpp)
+    target_link_libraries(StartaEngineLib PUBLIC ole32)
 endif()
 if(APPLE)
     set_target_properties(StartaEngineLib PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
-    target_sources(StartaEngineLib PRIVATE src/input/RelativeMouseMac.mm src/game/WindowSurfaceMac.mm)
-    target_link_libraries(StartaEngineLib PUBLIC "-framework AppKit")
+    target_sources(StartaEngineLib PRIVATE src/input/RelativeMouseMac.mm src/game/WindowSurfaceMac.mm
+        src/audio/AudioDeviceMac.mm)
+    target_link_libraries(StartaEngineLib PUBLIC "-framework AppKit" "-framework AudioToolbox")
     target_compile_definitions(StartaEngineLib PRIVATE GL_SILENCE_DEPRECATION)
 else()
     target_sources(StartaEngineLib PRIVATE src/input/RelativeMouse.cpp src/game/WindowSurface.cpp)
+    if(NOT WIN32)
+        target_sources(StartaEngineLib PRIVATE src/audio/AudioDeviceLinux.cpp)
+        target_link_libraries(StartaEngineLib PUBLIC ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
 option(STARTA_BUILD_TESTS "Build regression suites" ${PROJECT_IS_TOP_LEVEL})
@@ -67,6 +78,9 @@ if(STARTA_BUILD_TESTS)
     add_executable(StartaSceneTests tests/SceneTests.cpp)
     target_link_libraries(StartaSceneTests PRIVATE StartaCore)
     add_test(NAME StartaScenes COMMAND StartaSceneTests)
+    add_executable(StartaAudioTests tests/AudioTests.cpp)
+    target_link_libraries(StartaAudioTests PRIVATE StartaCore)
+    add_test(NAME StartaAudio COMMAND StartaAudioTests)
     add_executable(StartaGpuTests EXCLUDE_FROM_ALL tests/GpuLifetimeTests.cpp)
     target_link_libraries(StartaGpuTests PRIVATE StartaEngineLib)
     if(APPLE)

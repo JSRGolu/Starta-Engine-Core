@@ -9,6 +9,7 @@ class Behavior {
     bool started = false;
 
   protected:
+    bool hasOwner() const { return owner != nullptr; }
     Entity &entity() const { return *owner; }
     Scene &scene() const;
 

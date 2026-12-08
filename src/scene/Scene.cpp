@@ -119,13 +119,14 @@ WorldTransform Scene::worldTransform(const Entity &e, bool interpolated) const {
         const auto &tr = e.transform;
         bool dirty = !e.worldInitialized || e.cachedPos != tr.position ||
                      e.cachedRot != tr.rotation || e.cachedScale != tr.scale ||
-                     e.cachedParentVersion != parentVer;
+                     e.cachedOrient != tr.orientation || e.cachedParentVersion != parentVer;
         if (dirty) {
             WorldTransform local = tr.toWorld();
             e.cachedWorld = parent ? WorldTransform::compose(parentWorld, local) : local;
             e.cachedPos = tr.position;
             e.cachedRot = tr.rotation;
             e.cachedScale = tr.scale;
+            e.cachedOrient = tr.orientation;
             e.cachedParentVersion = parentVer;
             e.worldInitialized = true;
             ++e.worldVer;

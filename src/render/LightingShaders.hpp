@@ -10,6 +10,8 @@ layout(location=5) in vec4 instCol1;        // xyz = world col1, w = relOffset.y
 layout(location=6) in vec4 instCol2;        // xyz = world col2, w = relOffset.z
 layout(location=7) in vec4 instTintEm;      // rgb = combined tint, a = emission
 layout(location=8) in vec4 instOriginProbe; // xyz = worldOriginMod, w = localProbeBlend
+layout(location=9) in vec4 aJoints;         // 4 bone indices (0..127)
+layout(location=10) in vec4 aWeights;       // 4 normalized bone weights
 
 layout(std140) uniform FrameBlock {
     vec4 forwardAspect;
@@ -33,9 +35,13 @@ layout(std140) uniform FrameBlock {
     vec4 lightMeta;
 };
 
+layout(std140) uniform BoneBlock {
+    mat4 bones[128];
+};
+
 uniform vec3 offset, col0, col1, col2, worldOriginMod, tint;
 uniform float emission, localProbeBlend;
-uniform int depthPass, instanced;
+uniform int depthPass, instanced, skinned;
 
 out vec3 p, surfaceNormal, localNormal, localPos, worldTexPos, albedo, vTint, shadowClip0, shadowClip1;
 out vec2 fragUv;
@@ -63,7 +69,19 @@ void main() {
         vProbeBlend = localProbeBlend;
     }
 
-    vec3 rotated = c0 * position.x + c1 * position.y + c2 * position.z;
+    vec3 pos = position;
+    vec3 nrm = normal;
+    if (skinned != 0) {
+        ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(127));
+        mat4 skinMat = bones[j.x] * aWeights.x
+                     + bones[j.y] * aWeights.y
+                     + bones[j.z] * aWeights.z
+                     + bones[j.w] * aWeights.w;
+        pos = (skinMat * vec4(position, 1.0)).xyz;
+        nrm = mat3(skinMat) * normal;
+    }
+
+    vec3 rotated = c0 * pos.x + c1 * pos.y + c2 * pos.z;
     p = rotated + off;
     gl_ClipDistance[0] = dot(vec4(p, 1.), clipPlane);
 
@@ -94,10 +112,10 @@ void main() {
     vec3 adj2 = cross(c0, c1);
     float det = dot(c0, adj0);
     float invDet = det < 0. ? -1. / max(-det, 1e-12) : 1. / max(det, 1e-12);
-    surfaceNormal = (adj0 * normal.x + adj1 * normal.y + adj2 * normal.z) * invDet;
+    surfaceNormal = (adj0 * nrm.x + adj1 * nrm.y + adj2 * nrm.z) * invDet;
 
-    localNormal = normal;
-    localPos = position * vec3(length(c0), length(c1), length(c2));
+    localNormal = nrm;
+    localPos = pos * vec3(length(c0), length(c1), length(c2));
     worldTexPos = rotated + originMod;
     albedo = color;
     fragUv = uv;
@@ -136,9 +154,12 @@ in float depth, vEmission, vProbeBlend;
 
 uniform sampler2D sunDepth0, sunDepth1;
 uniform sampler2D albedoMap, roughnessMap, detailMap, planarTex;
+uniform sampler2D normalMap, heightMap, emissiveMap, aoMap;
 uniform samplerCube skyEnv, localEnv;
-uniform float roughness, metallic, uvScale;
+uniform float roughness, metallic, uvScale, normalStrength, heightScale, aoStrength;
+uniform vec3 emissiveColor;
 uniform int pbrEnabled, terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv, planarWater;
+uniform int hasNormalMap, hasHeightMap, hasEmissiveMap, hasAoMap, packedMr;
 out vec4 pixel;
 
 const float PI = 3.14159265359;
@@ -157,6 +178,59 @@ vec3 sampleTriplanar(sampler2D tex, vec3 pos, vec3 n, float scale) {
     vec3 y = texture(tex, pos.xz * scale).rgb;
     vec3 z = texture(tex, pos.xy * scale).rgb;
     return x * w.x + y * w.y + z * w.z;
+}
+vec3 sampleTriplanarNormal(sampler2D tex, vec3 pos, vec3 n, float scale, float strength) {
+    vec3 w = pow(abs(n), vec3(4.));
+    w /= max(w.x + w.y + w.z, 1e-4);
+    vec3 tnX = texture(tex, pos.zy * scale).xyz * 2. - 1.;
+    vec3 tnY = texture(tex, pos.xz * scale).xyz * 2. - 1.;
+    vec3 tnZ = texture(tex, pos.xy * scale).xyz * 2. - 1.;
+    tnX.xy *= strength;
+    tnY.xy *= strength;
+    tnZ.xy *= strength;
+    vec3 nX = vec3(n.x, tnX.y + n.y, tnX.x + n.z);
+    vec3 nY = vec3(tnY.x + n.x, n.y, tnY.y + n.z);
+    vec3 nZ = vec3(tnZ.x + n.x, tnZ.y + n.y, n.z);
+    return normalize(nX * w.x + nY * w.y + nZ * w.z);
+}
+bool buildCotangentFrame(vec3 N, vec3 pos, vec2 uv, out mat3 TBN) {
+    vec3 dp1 = dFdx(pos);
+    vec3 dp2 = dFdy(pos);
+    vec2 duv1 = dFdx(uv);
+    vec2 duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, N);
+    vec3 dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float maxLen2 = max(dot(T, T), dot(B, B));
+    if (maxLen2 < 1e-10) {
+        TBN = mat3(1.0);
+        return false;
+    }
+    float invmax = inversesqrt(maxLen2);
+    TBN = mat3(T * invmax, B * invmax, N);
+    return true;
+}
+vec2 parallaxUv(vec2 uv, vec3 viewDirTs, float scale) {
+    const float numLayers = 8.0;
+    float layerDepth = 1.0 / numLayers;
+    float currentLayerDepth = 0.0;
+    vec2 P = viewDirTs.xy / max(viewDirTs.z, 0.25) * scale;
+    vec2 deltaUv = P / numLayers;
+    vec2 currentUv = uv;
+    float currentDepthMap = 1.0 - texture(heightMap, currentUv).r;
+    for (int i = 0; i < 8; ++i) {
+        if (currentLayerDepth >= currentDepthMap) break;
+        currentUv -= deltaUv;
+        currentDepthMap = 1.0 - texture(heightMap, currentUv).r;
+        currentLayerDepth += layerDepth;
+    }
+    vec2 prevUv = currentUv + deltaUv;
+    float afterDepth = currentDepthMap - currentLayerDepth;
+    float beforeDepth = (1.0 - texture(heightMap, prevUv).r) - (currentLayerDepth - layerDepth);
+    float denom = afterDepth - beforeDepth;
+    float weight = abs(denom) > 1e-5 ? clamp(afterDepth / denom, 0.0, 1.0) : 0.0;
+    return mix(currentUv, prevUv, weight);
 }
 float sampleCascade(sampler2D map, vec3 clip, vec3 dx, vec3 dy) {
     if (any(greaterThanEqual(abs(clip), vec3(1.)))) return 1.;
@@ -234,6 +308,8 @@ void main() {
     vec3 baseLinear = srgbToLinear(albedo) * srgbToLinear(vTint);
     float effRoughness = clamp(roughness, .04, 1.);
     float effMetallic = clamp(metallic, 0., 1.);
+    float matAo = 1.;
+    vec3 emissiveTerm = vec3(0.);
 
     if (terrainMode != 0) {
         vec3 grassCol = sampleTriplanar(albedoMap, worldTexPos, n, uvScale);
@@ -245,19 +321,55 @@ void main() {
         float macro = .90 + .16 * sin(worldTexPos.x * .11) * cos(worldTexPos.z * .11);
         baseLinear *= mix(vec3(1.), surface * 1.45 * macro, .78);
         effRoughness = mix(.88, .82, cliffW);
-    } else if (hasAlbedoMap != 0 || hasRoughnessMap != 0) {
-        vec2 boxUv = abs(localNormal.y) > .5 ? localPos.xz
-                   : abs(localNormal.x) > .5 ? localPos.zy : localPos.xy;
-        vec2 tc = (hasUv != 0 ? fragUv : boxUv) * uvScale;
-        if (hasAlbedoMap != 0) {
-            vec3 tex = useTriplanar != 0 ? sampleTriplanar(albedoMap, worldTexPos, n, uvScale)
-                                         : texture(albedoMap, tc).rgb;
-            baseLinear *= tex;
-        }
-        if (hasRoughnessMap != 0) {
-            float rMap = useTriplanar != 0 ? sampleTriplanar(roughnessMap, worldTexPos, n, uvScale).r
-                                           : texture(roughnessMap, tc).r;
-            effRoughness = clamp(effRoughness * rMap, .04, 1.);
+    } else if (hasAlbedoMap != 0 || hasRoughnessMap != 0 || hasNormalMap != 0 ||
+               hasHeightMap != 0 || hasEmissiveMap != 0 || hasAoMap != 0) {
+        if (useTriplanar != 0) {
+            vec3 geomN = n;
+            if (hasAlbedoMap != 0)
+                baseLinear *= sampleTriplanar(albedoMap, worldTexPos, geomN, uvScale);
+            if (hasRoughnessMap != 0) {
+                vec3 rm = sampleTriplanar(roughnessMap, worldTexPos, geomN, uvScale);
+                effRoughness = clamp(effRoughness * rm.r, .04, 1.);
+                if (packedMr != 0)
+                    effMetallic = clamp(effMetallic * rm.g, 0., 1.);
+            }
+            if (hasAoMap != 0) {
+                float aoSample = sampleTriplanar(aoMap, worldTexPos, geomN, uvScale).r;
+                matAo = mix(1., aoSample, aoStrength);
+            }
+            if (hasEmissiveMap != 0)
+                emissiveTerm = sampleTriplanar(emissiveMap, worldTexPos, geomN, uvScale) * emissiveColor;
+            if (hasNormalMap != 0 && normalStrength > .0001)
+                n = sampleTriplanarNormal(normalMap, worldTexPos, geomN, uvScale, normalStrength);
+        } else {
+            vec2 boxUv = abs(localNormal.y) > .5 ? localPos.xz
+                       : abs(localNormal.x) > .5 ? localPos.zy : localPos.xy;
+            vec2 tc = (hasUv != 0 ? fragUv : boxUv) * uvScale;
+            mat3 TBN;
+            bool hasTbn = (hasHeightMap != 0 || hasNormalMap != 0)
+                              ? buildCotangentFrame(n, p, tc, TBN)
+                              : false;
+            if (hasHeightMap != 0 && heightScale > .0001 && hasTbn) {
+                vec3 viewTs = normalize(vec3(dot(V, TBN[0]), dot(V, TBN[1]), dot(V, TBN[2])));
+                tc = parallaxUv(tc, viewTs, heightScale);
+            }
+            if (hasAlbedoMap != 0)
+                baseLinear *= texture(albedoMap, tc).rgb;
+            if (hasRoughnessMap != 0) {
+                vec4 rm = texture(roughnessMap, tc);
+                effRoughness = clamp(effRoughness * rm.r, .04, 1.);
+                if (packedMr != 0)
+                    effMetallic = clamp(effMetallic * rm.g, 0., 1.);
+            }
+            if (hasAoMap != 0)
+                matAo = mix(1., texture(aoMap, tc).r, aoStrength);
+            if (hasEmissiveMap != 0)
+                emissiveTerm = texture(emissiveMap, tc).rgb * emissiveColor;
+            if (hasNormalMap != 0 && normalStrength > .0001 && hasTbn) {
+                vec3 tn = texture(normalMap, tc).xyz * 2. - 1.;
+                tn.xy *= normalStrength;
+                n = normalize(TBN * tn);
+            }
         }
     }
 
@@ -266,7 +378,7 @@ void main() {
     vec3 lit;
     if (pbrEnabled == 0) {
         float incidence = max(dot(n, sunDirection), 0.);
-        vec3 lighting = fill + sunlight * (incidence * sunVis);
+        vec3 lighting = fill * matAo + sunlight * (incidence * sunVis);
         for (int i = 0; i < lightCount; ++i) {
             vec3 delta = lampPosRange[i].xyz - p;
             float d = length(delta);
@@ -277,12 +389,12 @@ void main() {
             float spot = outerCos > -.99 ? smoothstep(outerCos, innerCos, dot(-L, lampDirOuter[i].xyz)) : 1.;
             lighting += lampColInner[i].xyz * max(dot(n, L), 0.) * fade * fade * spot;
         }
-        lit = baseLinear * (lighting + vEmission);
+        lit = baseLinear * (lighting + vEmission) + emissiveTerm;
     } else {
         float NdotV = max(dot(n, V), 1e-4);
         vec3 F0 = mix(vec3(.04), baseLinear, effMetallic);
         vec3 Fenv = F0 + (max(vec3(1. - effRoughness), F0) - F0) * pow(1. - NdotV, 5.);
-        vec3 diffuseAmbient = (1. - Fenv) * (1. - effMetallic) * baseLinear * fill;
+        vec3 diffuseAmbient = (1. - Fenv) * (1. - effMetallic) * baseLinear * fill * matAo;
         vec3 direct = evalBrdf(baseLinear, n, V, sunDirection, effRoughness, effMetallic) * sunlight * sunVis;
         for (int i = 0; i < lightCount; ++i) {
             vec3 delta = lampPosRange[i].xyz - p;
@@ -300,8 +412,8 @@ void main() {
         if (vProbeBlend > .001)
             env = mix(env, textureLod(localEnv, R, mip).rgb, vProbeBlend);
         float gloss = (1. - effRoughness) * (1. - effRoughness);
-        vec3 envSpec = env * Fenv * envIntensity * mix(.12, 1., gloss);
-        lit = diffuseAmbient + direct + envSpec + baseLinear * vEmission;
+        vec3 envSpec = env * Fenv * envIntensity * mix(.12, 1., gloss) * matAo;
+        lit = diffuseAmbient + direct + envSpec + baseLinear * vEmission + emissiveTerm;
 
         if (planarWater != 0) {
             vec2 screenUv = gl_FragCoord.xy * invViewport;

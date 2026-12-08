@@ -8,7 +8,7 @@ namespace starta {
 enum class ProceduralTexture { None, Stone, DirtRoad, Grass, CliffRock, Brick, Metal, Checker };
 
 /// CPU-side RGBA8 texture payload. Works identically for procedural textures or decoded image files.
-/// Color contract: albedo images use srgb = true; roughness/masks/data maps use srgb = false.
+/// Color contract: albedo & emissive maps use srgb = true; normal, height, roughness & AO use false.
 struct TextureImage {
     unsigned width = 0, height = 0;
     bool srgb = true;
@@ -19,17 +19,30 @@ struct TextureImage {
 };
 using TextureImagePtr = std::shared_ptr<const TextureImage>;
 
-/// Shareable surface material for meshes. Existing scenes without a MaterialAsset continue to work
-/// using MeshComponent::tint and MeshComponent::emission.
+/// Shareable 6-channel PBR surface material. Existing scenes without a MaterialAsset continue to
+/// work via MeshComponent::tint and MeshComponent::emission.
 struct MaterialAsset {
     Vec3 baseColor{1, 1, 1};
-    float roughness = .82f;        // 0.04 = mirror smooth, 1.0 = completely matte
-    float metallic = 0.f;          // 0.0 = dielectric, 1.0 = metal
+    float roughness = .82f; // 0.04 = mirror smooth, 1.0 = completely matte
+    float metallic = 0.f;   // 0.0 = dielectric, 1.0 = metal
     float emission = 0.f;
+    Vec3 emissiveColor{1, 1, 1}; // Multiplies customEmissive (sRGB -> linear)
     float uvScale = 1.f;
     ProceduralTexture texture = ProceduralTexture::None;
-    TextureImagePtr customAlbedo;    // Optional authored sRGB albedo texture
-    TextureImagePtr customRoughness; // Optional authored linear roughness map (red channel)
+    bool proceduralRelief = false; // Synthesize matching normal & height maps for procedural textures
+
+    // Imported or custom texture maps (Milestone 2):
+    TextureImagePtr customAlbedo;    // Base Color (sRGB)
+    TextureImagePtr customNormal;    // Tangent-space normal map (linear RGB -> [-1, 1])
+    TextureImagePtr customHeight;    // Parallax height map (linear R: 0 = recessed, 1 = raised)
+    TextureImagePtr customRoughness; // Linear roughness (R) or packed MR (R = roughness, G = metallic)
+    TextureImagePtr customAo;        // Material ambient occlusion (linear R)
+    TextureImagePtr customEmissive;  // Emissive color map (sRGB)
+
+    float normalStrength = 1.f;
+    float heightScale = 0.f;         // Parallax depth in UV units (e.g. 0.025..0.05); 0 disables
+    float aoStrength = 1.f;
+    bool metallicRoughnessPacked = false; // When true, customRoughness.g scales metallic
     bool triplanar = false;          // Project texture in world space (avoids cliff stretching)
     bool planarReflection = false;   // Opt-in planar reflection surface (e.g. calm water)
     bool doubleSided = false;        // Disable back-face culling for thin/open surfaces
@@ -39,6 +52,8 @@ struct MaterialAsset {
         m->baseColor = tint;
         m->roughness = .84f;
         m->texture = ProceduralTexture::Stone;
+        m->proceduralRelief = true;
+        m->normalStrength = .75f;
         m->triplanar = true;
         m->uvScale = .5f;
         return m;
@@ -48,6 +63,8 @@ struct MaterialAsset {
         m->baseColor = tint;
         m->roughness = .92f;
         m->texture = ProceduralTexture::DirtRoad;
+        m->proceduralRelief = true;
+        m->normalStrength = .55f;
         m->triplanar = true;
         m->uvScale = .45f;
         return m;
@@ -57,6 +74,8 @@ struct MaterialAsset {
         m->baseColor = tint;
         m->roughness = .88f;
         m->texture = ProceduralTexture::Grass;
+        m->proceduralRelief = true;
+        m->normalStrength = .50f;
         m->triplanar = true;
         m->uvScale = .45f;
         return m;
@@ -66,6 +85,8 @@ struct MaterialAsset {
         m->baseColor = tint;
         m->roughness = .86f;
         m->texture = ProceduralTexture::CliffRock;
+        m->proceduralRelief = true;
+        m->normalStrength = .85f;
         m->triplanar = true;
         m->uvScale = .35f;
         return m;

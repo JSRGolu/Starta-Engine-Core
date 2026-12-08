@@ -6,6 +6,7 @@
 #include "render/CameraRig.hpp"
 #include "scene/Entity.hpp"
 #include "scene/ProceduralWorld.hpp"
+#include "scene/SceneAudio.hpp"
 #include "scene/SceneLighting.hpp"
 #include <set>
 #include <unordered_map>
@@ -38,6 +39,7 @@ class Scene {
     PhysicsEngine physics{terrain};
     std::unique_ptr<ProceduralWorld> procedural;
     SceneLighting lighting;
+    SceneAudio audio;
     CameraRig rig;
     std::uint64_t cameraTarget = 0;
     bool interpolateTransforms = true;

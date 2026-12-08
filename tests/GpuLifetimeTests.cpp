@@ -1,11 +1,15 @@
+#include "assets/ModelLoader.hpp"
+#include "audio/AudioDevice.hpp"
+#include "audio/SoundSynth.hpp"
 #include "game/GameHost.hpp"
+#include "mesh/PrimitiveFactory.hpp"
 #include "render/FrameStats.hpp"
 #include "render/HudOverlay.hpp"
 #include "render/PresentPass.hpp"
 #include "render/RenderTarget.hpp"
 #include "render/Renderer.hpp"
 #include "render/TextureCache.hpp"
-#include "mesh/PrimitiveFactory.hpp"
+#include "scene/AnimationPlayer.hpp"
 #include "scene/SceneManager.hpp"
 #include <SFML/Window/Window.hpp>
 #include <cmath>
@@ -623,6 +627,351 @@ void milestone1Checks(GlFunctions &gl) {
                  "InstancedMeshComponent, back-face/doubleSided/negative-scale, hierarchy render & "
                  "depth pre-pass\n";
 }
+void milestone2Checks(GlFunctions &gl) {
+    auto makeSolidImg = [](std::uint8_t r, std::uint8_t g, std::uint8_t b, bool srgb,
+                           unsigned sz = 8) {
+        auto img = std::make_shared<TextureImage>();
+        img->width = img->height = sz;
+        img->srgb = srgb;
+        img->pixels.resize(size_t(sz) * sz * 4);
+        for (size_t i = 0; i < size_t(sz) * sz; ++i) {
+            img->pixels[i * 4 + 0] = r;
+            img->pixels[i * 4 + 1] = g;
+            img->pixels[i * 4 + 2] = b;
+            img->pixels[i * 4 + 3] = 255;
+        }
+        return TextureImagePtr(img);
+    };
+
+    // 1. UV-mapped welded OBJ quad with 4-quadrant sRGB texture + auto-instancing 50 instances.
+    {
+        const char *quadObj = R"(
+v -1 -1 0
+v  1 -1 0
+v  1  1 0
+v -1  1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1 4/4/1
+)";
+        auto loaded = ModelLoader::loadObjMemory(quadObj);
+        if (!loaded)
+            throw std::runtime_error("M2 OBJ quad load failed");
+        // 4-quadrant texture (OpenGL bottom-up: y < 16 is bottom, y >= 16 is top)
+        auto quadImg = std::make_shared<TextureImage>();
+        quadImg->width = quadImg->height = 32;
+        quadImg->srgb = true;
+        quadImg->pixels.resize(32 * 32 * 4);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                auto *p = &quadImg->pixels[(size_t(y) * 32 + size_t(x)) * 4];
+                if (y < 16 && x < 16) { p[0] = 255; p[1] = 20; p[2] = 20; }       // BL: Red
+                else if (y < 16 && x >= 16) { p[0] = 20; p[1] = 255; p[2] = 20; } // BR: Green
+                else if (y >= 16 && x < 16) { p[0] = 20; p[1] = 20; p[2] = 255; } // TL: Blue
+                else { p[0] = 255; p[1] = 255; p[2] = 20; }                       // TR: Yellow
+                p[3] = 255;
+            }
+        }
+        auto mat = std::make_shared<MaterialAsset>();
+        mat->customAlbedo = quadImg;
+        mat->emission = 1.5f;
+
+        struct UvScene : Scene {
+            void build() override {}
+        } us;
+        us.rig.camera.position = {0, 0, 3.2};
+        us.rig.camera.yaw = us.rig.camera.pitch = 0;
+        us.lighting.sunIntensity = 0;
+        us.lighting.ambient = {0, 0, 0};
+        us.lighting.shadows = false;
+        auto &q = us.spawn("Quad", {0, 0, 0});
+        q.mesh = MeshComponent{loaded.value->subMeshes[0].mesh};
+        q.mesh->uvs = loaded.value->subMeshes[0].uvs;
+        q.mesh->material = mat;
+
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        rt.bind();
+        renderer.render(us.rig.camera, {}, fs, 3, false, &us);
+        present.run(rt, 0, fs, us.rig.projection, us.lighting.post, false);
+        auto sample = [](int x, int y) {
+            std::array<GLubyte, 4> px{};
+            glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            return px;
+        };
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        auto bl = sample(52, 52), br = sample(76, 52), tl = sample(52, 76), tr = sample(76, 76);
+        if (bl[0] < bl[1] + 80 || br[1] < br[0] + 80 || tl[2] < tl[0] + 80 ||
+            tr[0] < 150 || tr[1] < 150 || tr[2] > 120)
+            throw std::runtime_error("M2 UV 4-quadrant texture readback mismatch");
+
+        // Auto-instancing 50 spawned copies of the same UV-mapped ModelAsset -> 1 batch.
+        struct InstScene : Scene {
+            void build() override {}
+        } is;
+        is.rig.camera.position = {0, 0, 12};
+        is.rig.camera.yaw = is.rig.camera.pitch = 0;
+        is.lighting.shadows = false;
+        for (int i = 0; i < 50; ++i) {
+            auto &e = is.spawn("Q", {(i % 10 - 4.5) * .6, (i / 10 - 2.) * .6, 0});
+            e.transform.scale = {.2, .2, .2};
+            e.mesh = MeshComponent{loaded.value->subMeshes[0].mesh};
+            e.mesh->uvs = loaded.value->subMeshes[0].uvs;
+            e.mesh->material = mat;
+        }
+        FrameStats stats(gl);
+        renderer.stats = &stats;
+        stats.beginFrame();
+        rt.bind();
+        renderer.render(is.rig.camera, {}, fs, 3, false, &is);
+        present.run(rt, 0, fs, is.rig.projection, is.lighting.post, false);
+        stats.endFrame(1.0);
+        if (stats.instancedBatches != 1 || stats.renderedInstances != 50)
+            throw std::runtime_error("M2 imported UV mesh failed to auto-instance into 1 batch");
+    }
+
+    // 2. Normal Map, Parallax Height Map & Emissive Map + Bloom readback checks.
+    {
+        const char *quadObj = R"(
+v -1.5 -1.5 0
+v  1.5 -1.5 0
+v  1.5  1.5 0
+v -1.5  1.5 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1 4/4/1
+)";
+        auto loaded = ModelLoader::loadObjMemory(quadObj);
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        rt.resize(fs.scene, 1, true);
+
+        // 2a. Normal map tilt check: light from +X, right-tilted normal vs left-tilted normal.
+        struct NormScene : Scene {
+            void build() override {}
+        } ns;
+        ns.rig.camera.position = {0, 0, 3.2};
+        ns.rig.camera.yaw = ns.rig.camera.pitch = 0;
+        ns.lighting.sunDirection = unit({1., 0., .35});
+        ns.lighting.sunIntensity = 1.4f;
+        ns.lighting.ambient = ns.lighting.groundFill = {0, 0, 0};
+        ns.lighting.environmentReflections = 0;
+        ns.lighting.shadows = false;
+        auto matN = std::make_shared<MaterialAsset>();
+        matN->baseColor = {.9, .9, .9};
+        matN->roughness = .85f;
+        matN->customNormal = makeSolidImg(240, 128, 160, false); // Tilted toward +X (sun)
+        auto &wall = ns.spawn("Wall", {0, 0, 0});
+        wall.mesh = MeshComponent{loaded.value->subMeshes[0].mesh};
+        wall.mesh->uvs = loaded.value->subMeshes[0].uvs;
+        wall.mesh->material = matN;
+        auto renderCenter = [&](Scene &sc) {
+            rt.bind();
+            renderer.render(sc.rig.camera, {}, fs, 3, false, &sc);
+            present.run(rt, 0, fs, sc.rig.projection, sc.lighting.post, false);
+            std::array<GLubyte, 4> px{};
+            gl.BindFramebuffer(ReadFramebuffer, 0);
+            glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            return px;
+        };
+        auto brightNorm = renderCenter(ns);
+        matN->customNormal = makeSolidImg(15, 128, 160, false); // Tilted away toward -X
+        auto darkNorm = renderCenter(ns);
+        if (brightNorm[0] < darkNorm[0] + 45)
+            throw std::runtime_error("M2 Normal Map did not perturb grazing-light shading");
+
+        // 2b. Parallax Height Map UV-shift check at oblique viewing angle.
+        auto splitTex = std::make_shared<TextureImage>();
+        splitTex->width = splitTex->height = 32;
+        splitTex->srgb = true;
+        splitTex->pixels.resize(32 * 32 * 4);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                auto *p = &splitTex->pixels[(size_t(y) * 32 + size_t(x)) * 4];
+                // Left half (u < 0.5) = bright red, right half (u >= 0.5) = bright blue
+                p[0] = x < 16 ? 255 : 15;
+                p[1] = 15;
+                p[2] = x < 16 ? 15 : 255;
+                p[3] = 255;
+            }
+        }
+        struct PomScene : Scene {
+            void build() override {}
+        } ps;
+        // View from +X angled toward the quad center slightly left of the u=0.5 seam:
+        ps.rig.camera.position = {2.2, 0, 2.2};
+        ps.rig.camera.yaw = -pi / 4.; // Looks along (-0.707, 0, -0.707) at (0, 0, 0)
+        ps.rig.camera.pitch = 0;
+        ps.lighting.sunIntensity = 0;
+        ps.lighting.ambient = {0, 0, 0};
+        ps.lighting.shadows = false;
+        auto matP = std::make_shared<MaterialAsset>();
+        matP->customAlbedo = splitTex;
+        matP->customHeight = makeSolidImg(0, 0, 0, false); // Deeply recessed cavity (depth = 1)
+        matP->emission = 1.5f;
+        matP->heightScale = 0.f;
+        // Shift quad slightly so screen center lands at u = 0.53 (blue) when heightScale = 0,
+        // and shifts left across u = 0.50 into red when heightScale = 0.14!
+        auto &pq = ps.spawn("PomQuad", {-.10, 0, 0});
+        pq.mesh = MeshComponent{loaded.value->subMeshes[0].mesh};
+        pq.mesh->uvs = loaded.value->subMeshes[0].uvs;
+        pq.mesh->material = matP;
+        auto noPom = renderCenter(ps);
+        matP->heightScale = .14f;
+        auto withPom = renderCenter(ps);
+        if (noPom[2] <= noPom[0] + 50 || withPom[0] <= withPom[2] + 50)
+            throw std::runtime_error("M2 Parallax Height Map failed to shift UV sample across seam");
+
+        // 2c. Emissive Map + Bloom halo check.
+        auto emImg = std::make_shared<TextureImage>();
+        emImg->width = emImg->height = 32;
+        emImg->srgb = true;
+        emImg->pixels.assign(32 * 32 * 4, 0);
+        for (int y = 13; y < 19; ++y) {
+            for (int x = 13; x < 19; ++x) {
+                auto *p = &emImg->pixels[(size_t(y) * 32 + size_t(x)) * 4];
+                p[0] = 255;
+                p[1] = 255;
+                p[2] = 255;
+                p[3] = 255;
+            }
+        }
+        struct EmScene : Scene {
+            void build() override {}
+        } es;
+        es.rig.camera.position = {0, 0, 3.6};
+        es.rig.camera.yaw = es.rig.camera.pitch = 0;
+        es.lighting.sunIntensity = 0;
+        es.lighting.ambient = es.lighting.groundFill = es.lighting.horizonColor =
+            es.lighting.zenithColor = {0, 0, 0};
+        es.lighting.shadows = false;
+        auto matE = std::make_shared<MaterialAsset>();
+        matE->baseColor = {.05, .05, .05};
+        matE->customEmissive = emImg;
+        matE->emissiveColor = {5., 1.2, .1};
+        auto &eq = es.spawn("EmQuad", {0, 0, 0});
+        eq.mesh = MeshComponent{loaded.value->subMeshes[0].mesh};
+        eq.mesh->uvs = loaded.value->subMeshes[0].uvs;
+        eq.mesh->material = matE;
+        rt.bind();
+        renderer.render(es.rig.camera, {}, fs, 3, false, &es);
+        es.lighting.post.bloom = false;
+        present.run(rt, 0, fs, es.rig.projection, es.lighting.post, false);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        std::array<GLubyte, 4> emCenter{}, emHaloOff{}, emHaloOn{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, emCenter.data());
+        glReadPixels(78, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, emHaloOff.data());
+        es.lighting.post.bloom = true;
+        es.lighting.post.bloomThreshold = 1.f;
+        es.lighting.post.bloomIntensity = .7f;
+        present.run(rt, 0, fs, es.rig.projection, es.lighting.post, false);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(78, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, emHaloOn.data());
+        if (emCenter[0] < 180 || emHaloOff[0] > 8 || emHaloOn[0] <= emHaloOff[0] + 6)
+            throw std::runtime_error("M2 Emissive Map failed to glow / drive bloom");
+    }
+
+    // 3. GPU Skeletal Skinning + Skinned Cast-Shadow readback check.
+    {
+        // Build a 2-bone skinned vertical box (y=0..1 bone 0, y=1..3 bone 1) above a white floor.
+        auto mesh = std::make_shared<Mesh>();
+        auto skin = std::make_shared<SkinData>();
+        auto appendBox = [&](Vec3 lo, Vec3 hi, std::uint8_t boneIdx) {
+            size_t before = mesh->size();
+            ChunkMesher::box(*mesh, {lo, hi}, {.95, .15, .15});
+            for (size_t i = before; i < mesh->size(); ++i) {
+                skin->joints.insert(skin->joints.end(), {boneIdx, 0, 0, 0});
+                skin->weights.insert(skin->weights.end(), {1.f, 0.f, 0.f, 0.f});
+            }
+        };
+        appendBox({-.35, 0., -.35}, {.35, 1., .35}, 0);
+        appendBox({-.35, 1., -.35}, {.35, 3., .35}, 1);
+
+        auto skel = std::make_shared<Skeleton>();
+        skel->bones.push_back({"RootBone", 0, Mat4::identity()});
+        Mat4 ibm1 = Mat4::identity();
+        ibm1.m[13] = -1.0; // Inverse of pivot at (0, 1, 0)
+        skel->bones.push_back({"TipBone", 1, ibm1});
+
+        struct SkinScene : Scene {
+            void build() override {}
+        } ss;
+        ss.rig.camera.position = {0, 8, 0};
+        ss.rig.camera.yaw = 0;
+        ss.rig.camera.pitch = -pi / 2; // Straight top-down view
+        ss.lighting.sunDirection = unit({0., 1., .55}); // Shadows project toward -Z!
+        ss.lighting.sunIntensity = 1.4f;
+        ss.lighting.ambient = {.05, .05, .05};
+        ss.lighting.groundFill = {.05, .05, .05};
+        ss.lighting.shadows = true;
+        ss.lighting.shadowCascades = 1;
+        ss.lighting.shadowResolution = 512;
+        ss.lighting.shadowRange = 12.f;
+
+        auto &floor = ss.spawn("Floor", {0, 0, 0});
+        floor.transform.scale = {12, 1, 12};
+        floor.mesh = MeshComponent{PrimitiveFactory::createPlane()};
+
+        auto &rootBone = ss.spawn("RootBone", {0, 0, 0});
+        auto &tipBone = ss.spawn("TipBone", {0, 1, 0});
+        tipBone.setParent(rootBone.id);
+        tipBone.transform.orientation = Quat::identity();
+
+        auto &pillar = ss.spawn("SkinnedPillar", {0, 0, 0});
+        pillar.mesh = MeshComponent{mesh};
+        pillar.mesh->skin = skin;
+        pillar.skinnedMesh.emplace();
+        pillar.skinnedMesh->skeleton = skel;
+        pillar.skinnedMesh->boneEntities = {rootBone.id, tipBone.id};
+
+        Renderer renderer(gl);
+        FrameSize fs = FrameSize::make({160, 160}, {160, 160}, 1.f);
+        auto sampleAt = [&](int x, int y) {
+            std::array<GLubyte, 4> px{};
+            glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            return px;
+        };
+        // Straight pose: world (-1.4, 0, 0) is open sunlit floor (x~56, y~80), and
+        // world (-1.4, 0, -0.75) (shadow zone when bent, x~56, y~93) is also sunlit floor!
+        renderer.render(ss.rig.camera, {}, fs, 3, false, &ss);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        auto armBefore = sampleAt(56, 80);
+        auto shadBefore = sampleAt(56, 93);
+
+        // Bend Bone1 90 degrees around +Z so upper arm swings horizontally over x = -1..-2!
+        tipBone.transform.orientation = Quat::fromAxisAngle({0, 0, 1}, pi / 2);
+        renderer.render(ss.rig.camera, {}, fs, 3, false, &ss);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        auto armAfter = sampleAt(56, 80);
+        auto shadAfter = sampleAt(56, 93);
+
+        // Color pass check: (-1.4, 0, 0) changed from neutral white floor to red skinned arm!
+        if (armBefore[0] - armBefore[1] > 20 || armAfter[0] < armAfter[1] + 55)
+            throw std::runtime_error("M2 GPU skeletal skinning did not deform mesh in color pass");
+        // Shadow pass check: bent arm cast a moving shadow onto (-1.4, 0, -0.75) in shadow pass!
+        if (shadAfter[0] + 40 >= shadBefore[0])
+            throw std::runtime_error("M2 GPU skeletal skinning did not deform cast shadow");
+    }
+
+    if (glGetError() != GL_NO_ERROR)
+        throw std::runtime_error("OpenGL error during v0.3 Milestone 2 checks");
+    std::cout << "PASS v0.3 Milestone 2 checks: UV-mapped OBJ/welding, auto-instanced models, "
+                 "Normal Map, Parallax Height Map, Emissive Map + bloom, GPU skinning + skinned "
+                 "shadows\n";
+}
 void lightingChecks(GlFunctions &gl) {
     struct Stage : Scene {void build() override {}} stage;
     Renderer renderer(gl);
@@ -718,6 +1067,7 @@ int main() {
         presentationChecks(gl);
         advancedGraphicsChecks(gl);
         milestone1Checks(gl);
+        milestone2Checks(gl);
         WorldState world;
         TemporalEngine time;
         {
@@ -793,7 +1143,21 @@ int main() {
         std::cout << "PASS driver queries: 0 live engine VAOs, VBOs, FBOs, RBOs, queries, "
                      "textures, shaders or programs after shutdown\n";
         window.close();
-        // 4. GameHost smoke test exercising 100/85/75/50% scales and scene transitions.
+        // 4. Native AudioDevice lifecycle smoke check (opens OS PCM device if available & closes cleanly).
+        {
+            AudioDevice dev(true);
+            auto clip = SoundSynth::tone(440.f, 0.03f, WaveShape::Sine, {}, 0.001f); // near-silent
+            dev.mixer().play(clip);
+            std::array<float, 256> offline{};
+            if (!dev.isOutputOpen())
+                dev.mixer().renderFrames(offline.data(), 128);
+            dev.mixer().stopAll(0.005f, true);
+            dev.mixer().collectRetired();
+            std::cout << "PASS native AudioDevice check: "
+                      << (dev.isOutputOpen() ? "CoreAudio 48kHz stream opened & closed cleanly\n"
+                                             : "offline fallback clean\n");
+        }
+        // 5. GameHost smoke test exercising 100/85/75/50% scales and scene transitions.
         GraphicsSettings gs;
         gs.width = 320;
         gs.height = 240;

@@ -15,6 +15,7 @@
 #include "render/TextureCache.hpp"
 #include "scene/MeshComponent.hpp"
 #include "scene/SceneLighting.hpp"
+#include "scene/SkinnedMeshComponent.hpp"
 #include "scene/TransformComponent.hpp"
 #include <array>
 #include <cstdint>
@@ -23,7 +24,8 @@
 #include <vector>
 namespace starta {
 /// High-throughput OpenGL 3.3 Core renderer with 6-plane frustum culling, automatic and explicit
-/// GPU instancing, indexed meshes, UBO globals, back-face culling, and Early-Z sky rejection.
+/// GPU instancing, 6-channel PBR texture mapping, 128-bone GPU skeletal skinning, indexed meshes,
+/// UBO globals, back-face culling, and Early-Z sky rejection.
 class Scene;
 class Renderer {
     struct LightBasis {
@@ -65,23 +67,33 @@ class Renderer {
     };
     struct SceneLocs {
         GLint offset, col0, col1, col2, worldOriginMod, tint, emission, localProbeBlend;
-        GLint depthPass, instanced;
-        GLint roughness, metallic, uvScale;
+        GLint depthPass, instanced, skinned;
+        GLint roughness, metallic, uvScale, normalStrength, heightScale, aoStrength, emissiveColor;
         GLint pbrEnabled, terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv,
-            planarWater;
+            planarWater, hasNormalMap, hasHeightMap, hasEmissiveMap, hasAoMap, packedMr;
     };
     struct DepthLocs {
-        GLint offset, col0, col1, col2, depthPass, instanced;
+        GLint offset, col0, col1, col2, depthPass, instanced, skinned;
     };
     struct SkyLocs {
         GLint forward, right, sunDirection, sunlight, horizonColor, zenithColor;
         GLint aspect, focal, linearOutput;
     };
+    struct AssetKey {
+        MeshAsset mesh;
+        UvAsset uvs;
+        SkinDataPtr skin;
+        bool operator<(const AssetKey &o) const;
+    };
     struct BatchKey {
         GpuMesh *mesh = nullptr;
-        GLuint albedoTex = 0, roughTex = 0;
+        GLuint albedoTex = 0, roughTex = 0, normalTex = 0, heightTex = 0, emissiveTex = 0,
+               aoTex = 0;
         float roughness = .85f, metallic = 0.f, uvScale = 1.f;
-        bool pbr = false, triplanar = false, doubleSided = false, flipped = false, isWater = false;
+        float normalStrength = 1.f, heightScale = 0.f, aoStrength = 1.f;
+        float emissiveR = 1.f, emissiveG = 1.f, emissiveB = 1.f;
+        bool pbr = false, triplanar = false, doubleSided = false, flipped = false, isWater = false,
+             packedMr = false;
         bool operator==(const BatchKey &) const = default;
         bool operator<(const BatchKey &o) const;
     };
@@ -94,6 +106,10 @@ class Renderer {
         double distSq = 0;
         float maxDrawDist = 0, shadowMaxDist = 0;
         bool castsShadow = true;
+    };
+    struct SkinnedItem {
+        ExtractedItem item;
+        std::vector<float> boneFloats; // count * 16 column-major floats (max 128 * 16)
     };
     struct InstanceCluster {
         Vec3 center{};
@@ -121,7 +137,7 @@ class Renderer {
     SceneLocs sceneLocs{};
     DepthLocs depthLocs{};
     SkyLocs skyLocs{};
-    GLuint frameUbo = 0, instanceVbo = 0;
+    GLuint frameUbo = 0, boneUbo = 0, instanceVbo = 0;
     std::size_t instanceVboCapacity = 0;
     ShadowMap shadowMap;
     SkyProbe skyProbe;
@@ -130,10 +146,11 @@ class Renderer {
     std::map<std::uint64_t, std::unique_ptr<SkyProbe>> localProbes;
     std::map<std::uint64_t, InstancedCache> instancedCaches;
     GpuMesh sphere, box, skyTriangle;
-    std::map<MeshAsset, GpuMesh, std::owner_less<MeshAsset>> assets;
+    std::map<AssetKey, GpuMesh> assets;
     std::unordered_map<Coord, GpuMesh, CoordHash> tiles;
     // Reusable per-frame scratch buffers (zero per-frame heap churn after warmup).
     std::vector<ExtractedItem> frameItems;
+    std::vector<SkinnedItem> skinnedItems;
     std::vector<std::size_t> visibleIndices;
     std::vector<InstanceGpu> instanceScratch;
     struct DrawBatch {
@@ -150,7 +167,9 @@ class Renderer {
     double elapsedTime = 0;
 
     void resolveLocs();
-    GpuMesh &ensureAsset(const MeshAsset &);
+    GpuMesh &ensureAsset(const MeshAsset &, const UvAsset & = {}, const SkinDataPtr & = {});
+    BatchKey buildBatchKey(GpuMesh &gpu, const MaterialAsset *mat, bool allowPbr, bool doubleSided,
+                           bool flipped, bool skipTextures = false);
     void uploadInstances(std::span<const InstanceGpu>);
     void populateLights(FrameBlock &, const Camera &, Vec3 forward, const Scene *);
     void extractFrame(const Camera &, const Scene *, bool allowPbr);
