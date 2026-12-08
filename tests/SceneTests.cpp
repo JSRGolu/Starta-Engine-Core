@@ -1,4 +1,5 @@
 #include "mesh/PrimitiveFactory.hpp"
+#include "render/DynamicScaler.hpp"
 #include "render/GraphicsSettings.hpp"
 #include "scene/SceneManager.hpp"
 #include <iostream>
@@ -153,6 +154,48 @@ void rayTests() {
     auto r1 = rig.screenToWorldRay(320, 200, FrameSize::make({640, 400}, {640, 400}, 1.f));
     auto r2 = rig.screenToWorldRay(320, 200, FrameSize::make({640, 400}, {1280, 800}, .75f));
     check(length(r1.direction - r2.direction) < 1e-12, "Picking invariant to scale");
+
+    // Milestone B: FixedClock alpha and physics transform interpolation.
+    FixedClock clk;
+    int ticks = 0;
+    clk.advance(FixedClock::step * 1.5, [&](double) { ++ticks; });
+    check(ticks == 1 && std::abs(clk.alpha() - .5) < 1e-9, "FixedClock alpha");
+    Blank interpScene;
+    auto &mover = interpScene.spawn("Mover", {0, 10, 0});
+    mover.body = RigidBodyComponent{{6, 0, 0}, 1.f, 0.f}; // Constant +X velocity, zero gravity.
+    auto &nonPhys = interpScene.spawn("StaticAnim", {0, 0, 0});
+    interpScene.tick(FixedClock::step * 1.5, {});
+    check(mover.transform.hasPrevious && !nonPhys.transform.hasPrevious,
+          "Only physics bodies snapshot previous transform");
+    auto mid = mover.transform.interpolated(interpScene.interpolationAlpha());
+    check(mid.position.x > mover.transform.previousPosition.x &&
+              mid.position.x < mover.transform.position.x,
+          "Interpolated position between ticks");
+
+    // Milestone C & D: Material presets and spotlight cone cosines.
+    auto stone = MaterialAsset::stone();
+    auto metal = MaterialAsset::metal();
+    auto water = MaterialAsset::water();
+    check(stone->texture == ProceduralTexture::Stone && stone->triplanar &&
+              metal->metallic > .9f && water->planarReflection,
+          "Material presets");
+    auto spot = PointLightComponent::spot({1, 1, 1}, 2.f, 10.f, {0, -1, 0}, 20., 35.);
+    check(spot.isSpot() && spot.innerConeCos > spot.outerConeCos, "Spotlight cone");
+
+    // Milestone E: DynamicScaler hysteresis and cooldown.
+    DynamicScaler scaler;
+    scaler.cooldownFrames = 5;
+    scaler.reset(1.f);
+    for (int i = 0; i < 60; ++i)
+        scaler.update(14.0, 10.f);
+    check(scaler.currentScale() < 1.f, "DynamicScaler steps down under GPU load");
+    float held = scaler.currentScale();
+    for (int i = 0; i < 30; ++i)
+        scaler.update(9.5, 10.f); // Inside deadband: must stay stable.
+    check(scaler.currentScale() == held, "DynamicScaler deadband stability");
+    for (int i = 0; i < 120; ++i)
+        scaler.update(3.5, 10.f);
+    check(scaler.currentScale() == 1.f, "DynamicScaler recovers to 100%");
 }
 void streamedScene() {
     SceneManager manager;

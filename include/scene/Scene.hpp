@@ -34,7 +34,9 @@ class Scene {
     SceneLighting lighting;
     CameraRig rig;
     std::uint64_t cameraTarget = 0;
+    bool interpolateTransforms = true;
     GameInput input;
+    double interpolationAlpha() const { return clock.alpha(); }
     Entity &spawn(std::string name, Vec3 position = {});
     Entity *find(std::uint64_t) const;
     const auto &entities() const { return objects; }

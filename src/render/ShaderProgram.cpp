@@ -59,4 +59,10 @@ void ShaderProgram::uniform(const char *key, Vec3 v) const {
 void ShaderProgram::uniform(const char *key, float v) const {
     gl.Uniform1f(location(key), v);
 }
+void ShaderProgram::uniform(const char *key, float x, float y) const {
+    gl.Uniform2f(location(key), x, y);
+}
+void ShaderProgram::uniform(const char *key, float x, float y, float z, float w) const {
+    gl.Uniform4f(location(key), x, y, z, w);
+}
 } // namespace starta

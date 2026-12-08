@@ -39,7 +39,8 @@ target_compile_features(StartaCore PUBLIC cxx_std_20)
 target_include_directories(StartaCore PUBLIC include)
 target_link_libraries(StartaCore PUBLIC Threads::Threads)
 add_library(StartaEngineLib STATIC src/game/GameHost.cpp src/input/GameWindowInput.cpp src/input/InputHandler.cpp
-    src/render/GpuMesh.cpp src/render/ShadowMap.cpp src/render/RenderTarget.cpp src/render/FrameStats.cpp
+    src/render/GpuMesh.cpp src/render/ShadowMap.cpp src/render/SkyProbe.cpp src/render/TextureCache.cpp
+    src/render/RenderTarget.cpp src/render/PresentPass.cpp src/render/FrameStats.cpp
     src/render/ShaderProgram.cpp src/render/Renderer.cpp src/render/HudOverlay.cpp src/render/SeedEditor.cpp)
 target_link_libraries(StartaEngineLib PUBLIC StartaCore sfml-window sfml-system OpenGL::GL)
 if(WIN32)

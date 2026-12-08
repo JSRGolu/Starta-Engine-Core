@@ -1,8 +1,10 @@
 #include "game/GameHost.hpp"
 #include "render/FrameStats.hpp"
 #include "render/HudOverlay.hpp"
+#include "render/PresentPass.hpp"
 #include "render/RenderTarget.hpp"
 #include "render/Renderer.hpp"
+#include "render/TextureCache.hpp"
 #include "mesh/PrimitiveFactory.hpp"
 #include "scene/SceneManager.hpp"
 #include <SFML/Window/Window.hpp>
@@ -190,6 +192,309 @@ void presentationChecks(GlFunctions &gl) {
     std::cout << "PASS presentation checks: picking within 1px at 100/85/75/50% & 2x DPI, "
                  "sharp native HUD at 75%, 200-resize churn\n";
 }
+void advancedGraphicsChecks(GlFunctions &gl) {
+    // --- Milestone B: Single-point sRGB display encoding (grayscale ramp), MSAA & FXAA ---
+    {
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        Projection proj;
+        PostSettings post;
+        post.toneMap = ToneMap::None;
+        post.exposure = 1.f;
+        auto expectedSrgb = [](float lin) {
+            float s = lin <= .0031308f ? lin * 12.92f : 1.055f * std::pow(lin, 1.f / 2.4f) - .055f;
+            return int(std::lround(std::clamp(s, 0.f, 1.f) * 255.f));
+        };
+        for (int samples : {1, 4}) {
+            rt.resize(fs.scene, samples, true);
+            for (float v : {0.f, .18f, .50f, .90f}) {
+                rt.bind();
+                glClearColor(v, v, v, 1.f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                rt.resolve(false);
+                present.run(rt, 0, fs, proj, post, false);
+                std::array<GLubyte, 4> px{};
+                gl.BindFramebuffer(ReadFramebuffer, 0);
+                glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                if (std::abs(int(px[0]) - expectedSrgb(v)) > 2)
+                    throw std::runtime_error("Grayscale ramp failed (possible double gamma)");
+            }
+        }
+        // Verify neutral tone mapping compresses HDR > 1.0 smoothly without clipping to white.
+        rt.resize(fs.scene, 1, true);
+        rt.bind();
+        glClearColor(2.5f, 1.0f, 0.25f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        PostSettings neutral;
+        neutral.toneMap = ToneMap::Neutral;
+        present.run(rt, 0, fs, proj, neutral, false);
+        std::array<GLubyte, 4> hdrPx{};
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hdrPx.data());
+        if (!(hdrPx[0] > hdrPx[1] && hdrPx[1] > hdrPx[2] && hdrPx[0] > 200))
+            throw std::runtime_error("Neutral tone mapper failed on HDR input");
+
+        // Verify MSAA 4x and FXAA smooth a high-contrast diagonal edge.
+        struct EdgeScene : Scene {
+            void build() override {}
+        } edgeStage;
+        edgeStage.rig.camera.position = {0, 0, 0};
+        edgeStage.rig.camera.yaw = edgeStage.rig.camera.pitch = 0;
+        edgeStage.lighting.sunIntensity = 0;
+        edgeStage.lighting.ambient = edgeStage.lighting.groundFill = edgeStage.lighting.horizonColor =
+            edgeStage.lighting.zenithColor = {0, 0, 0};
+        auto &diag = edgeStage.spawn("Diag", {0, 0, -4});
+        diag.transform.rotation.z = .55;
+        diag.transform.scale = {1.2, 1.2, .1};
+        diag.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 1, 1}, 1.5f, true, false};
+        Renderer edgeRenderer(gl);
+        edgeRenderer.linearOutput = true;
+        auto countMidPixels = [&](int samples, bool fxaa) {
+            rt.resize(fs.scene, samples, true);
+            rt.bind();
+            edgeRenderer.render(edgeStage.rig.camera, {}, fs, 3, false, &edgeStage);
+            rt.resolve(false);
+            present.run(rt, 0, fs, proj, post, fxaa);
+            std::vector<GLubyte> buf(128 * 128 * 4);
+            gl.BindFramebuffer(ReadFramebuffer, 0);
+            glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+            int mid = 0;
+            for (size_t i = 0; i < buf.size(); i += 4)
+                if (buf[i] > 10 && buf[i] < 245)
+                    ++mid;
+            return mid;
+        };
+        int offMid = countMidPixels(1, false);
+        int msaaMid = countMidPixels(4, false);
+        int fxaaMid = countMidPixels(1, true);
+        if (RenderTarget::maxSupportedSamples() >= 4 && msaaMid <= offMid)
+            throw std::runtime_error("MSAA 4x did not smooth diagonal edge");
+        if (fxaaMid <= offMid)
+            throw std::runtime_error("FXAA did not smooth diagonal edge");
+    }
+
+    // --- Milestone C: Procedural texture determinism, custom prune, PBR specular/metallic ---
+    {
+        auto a = TextureCache::generate(ProceduralTexture::Stone, 42, 64);
+        auto b = TextureCache::generate(ProceduralTexture::Stone, 42, 64);
+        auto c = TextureCache::generate(ProceduralTexture::Stone, 99, 64);
+        if (!a.valid() || a.pixels != b.pixels || a.pixels == c.pixels)
+            throw std::runtime_error("Procedural texture determinism failed");
+        TextureCache cache(gl);
+        auto img = std::make_shared<TextureImage>(a);
+        if (cache.get(img) == 0 || cache.cachedCount() != 1)
+            throw std::runtime_error("Custom texture upload failed");
+        img.reset();
+        cache.prune();
+        if (cache.cachedCount() != 0)
+            throw std::runtime_error("Custom texture prune failed");
+
+        struct MatScene : Scene {
+            void build() override {}
+        } matStage;
+        matStage.rig.camera.position = {0, 1.5, 4.5};
+        matStage.rig.camera.yaw = 0;
+        matStage.rig.camera.pitch = -.25;
+        matStage.lighting.sunDirection = {0, .6, .8};
+        matStage.lighting.sunIntensity = 1.4f;
+        auto &metalBall = matStage.spawn("Metal", {-1.2, 0, 0});
+        metalBall.mesh = MeshComponent{PrimitiveFactory::createSphere()};
+        metalBall.mesh->material = MaterialAsset::metal({.95, .95, .95}, .10f);
+        auto &matteBall = matStage.spawn("Dirt", {1.2, 0, 0});
+        matteBall.mesh = MeshComponent{PrimitiveFactory::createSphere()};
+        matteBall.mesh->material = MaterialAsset::dirtRoad({.45, .40, .35});
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({240, 180}, {240, 180}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        rt.bind();
+        renderer.render(matStage.rig.camera, {}, fs, 3, false, &matStage);
+        present.run(rt, 0, fs, matStage.rig.projection, matStage.lighting.post, false);
+        std::vector<GLubyte> imgPx(240 * 180 * 4);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(0, 0, 240, 180, GL_RGBA, GL_UNSIGNED_BYTE, imgPx.data());
+        int metalPeak = 0, mattePeak = 0;
+        for (int y = 40; y < 140; ++y) {
+            for (int x = 20; x < 110; ++x)
+                metalPeak = std::max(metalPeak, int(imgPx[(size_t(y) * 240 + size_t(x)) * 4]));
+            for (int x = 130; x < 220; ++x)
+                mattePeak = std::max(mattePeak, int(imgPx[(size_t(y) * 240 + size_t(x)) * 4]));
+        }
+        if (metalPeak <= mattePeak + 20)
+            throw std::runtime_error("Polished metal did not produce stronger highlight than matte");
+    }
+
+    // --- Milestone D: Influence-ranked lights, spotlights, scalable shadows & half-res bloom ---
+    {
+        struct LightScene : Scene {
+            void build() override {}
+        } ls;
+        ls.rig.camera.position = {0, 1, 0};
+        ls.rig.camera.yaw = ls.rig.camera.pitch = 0;
+        ls.lighting.sunIntensity = 0;
+        ls.lighting.ambient = ls.lighting.groundFill = ls.lighting.horizonColor =
+            ls.lighting.zenithColor = {0, 0, 0};
+        auto &wall = ls.spawn("Wall", {0, 1, -6});
+        wall.transform.scale = {4, 4, .2};
+        wall.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 1, 1}};
+        // Place 8 weak lights close behind/beside camera; 1 strong visible red light near the wall.
+        for (int i = 0; i < 8; ++i)
+            ls.spawn("Dim", {double(i - 4) * .4, 1, 1.5}).pointLight =
+                PointLightComponent{{0, 0, 1}, .05f, 3.f};
+        ls.spawn("StrongRed", {0, 1, -4.5}).pointLight = PointLightComponent{{1, 0, 0}, 3.f, 8.f};
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({160, 120}, {160, 120}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        rt.bind();
+        renderer.render(ls.rig.camera, {}, fs, 3, false, &ls);
+        present.run(rt, 0, fs, ls.rig.projection, ls.lighting.post, false);
+        std::array<GLubyte, 4> px{};
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(80, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        if (px[0] < px[2] + 80)
+            throw std::runtime_error("Influence-ranked visible red light lost to dim behind lights");
+
+        // Spotlight cone test: center lit green, far off-cone stays dark.
+        struct SpotScene : Scene {
+            void build() override {}
+        } ss;
+        ss.rig.camera.position = {0, 6, 0};
+        ss.rig.camera.pitch = -pi / 2;
+        ss.lighting.sunIntensity = 0;
+        ss.lighting.ambient = ss.lighting.groundFill = ss.lighting.horizonColor =
+            ss.lighting.zenithColor = {0, 0, 0};
+        auto &floor = ss.spawn("Floor", {0, 0, 0});
+        floor.transform.scale = {10, .1, 10};
+        floor.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 1, 1}};
+        ss.spawn("Spot", {0, 3, 0}).pointLight =
+            PointLightComponent::spot({0, 1, 0}, 3.f, 12.f, {0, -1, 0}, 12., 20.);
+        rt.bind();
+        renderer.render(ss.rig.camera, {}, fs, 3, false, &ss);
+        present.run(rt, 0, fs, ss.rig.projection, ss.lighting.post, false);
+        std::array<GLubyte, 4> center{}, edge{};
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(80, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, center.data());
+        glReadPixels(15, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, edge.data());
+        if (center[1] < edge[1] + 80)
+            throw std::runtime_error("Spotlight cone failed to focus light");
+
+        // Half-res bloom halo test.
+        struct BloomScene : Scene {
+            void build() override {}
+        } bs;
+        bs.rig.camera.position = {0, 0, 0};
+        bs.rig.camera.yaw = bs.rig.camera.pitch = 0;
+        bs.lighting.sunIntensity = 0;
+        bs.lighting.ambient = bs.lighting.groundFill = bs.lighting.horizonColor =
+            bs.lighting.zenithColor = {0, 0, 0};
+        auto &lamp = bs.spawn("Glow", {0, 0, -5});
+        lamp.transform.scale = {.22, .22, .22};
+        lamp.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 1, 1}, 6.f, true, false};
+        rt.bind();
+        renderer.render(bs.rig.camera, {}, fs, 3, false, &bs);
+        bs.lighting.post.bloom = false;
+        present.run(rt, 0, fs, bs.rig.projection, bs.lighting.post, false);
+        std::array<GLubyte, 4> haloOff{}, haloOn{};
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(89, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, haloOff.data());
+        bs.lighting.post.bloom = true;
+        bs.lighting.post.bloomThreshold = 1.f;
+        bs.lighting.post.bloomIntensity = .6f;
+        present.run(rt, 0, fs, bs.rig.projection, bs.lighting.post, false);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(89, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, haloOn.data());
+        if (haloOff[0] > 5 || haloOn[0] <= haloOff[0] + 5)
+            throw std::runtime_error("Half-res bloom did not produce emissive halo");
+    }
+
+    // --- Milestone E: 2 shadow cascades, local probe, planar water reflection & SSAO ---
+    {
+        struct CascadeScene : Scene {
+            void build() override {}
+        } cs;
+        cs.rig.camera.position = {0, 10, 0};
+        cs.rig.camera.yaw = 0;
+        cs.rig.camera.pitch = -pi / 2;
+        cs.lighting.shadowCascades = 2;
+        cs.lighting.shadowResolution = 512;
+        cs.lighting.shadowNearRange = 8.f;
+        cs.lighting.shadowRange = 32.f;
+        cs.lighting.ambient = {.1, .1, .1};
+        auto &floor = cs.spawn("Floor", {0, 0, 0});
+        floor.transform.scale = {20, 1, 20};
+        floor.mesh = MeshComponent{PrimitiveFactory::createPlane()};
+        Renderer renderer(gl);
+        // Flat-floor self-shadow check with 2 cascades enabled.
+        std::array<GLubyte, 80 * 60 * 4> ref{}, act{};
+        cs.lighting.shadows = false;
+        renderer.render(cs.rig.camera, {}, 160, 120, 3, false, &cs);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(40, 30, 80, 60, GL_RGBA, GL_UNSIGNED_BYTE, ref.data());
+        cs.lighting.shadows = true;
+        renderer.render(cs.rig.camera, {}, 160, 120, 3, false, &cs);
+        glReadPixels(40, 30, 80, 60, GL_RGBA, GL_UNSIGNED_BYTE, act.data());
+        for (size_t i = 0; i < act.size(); ++i)
+            if (std::abs(int(ref[i]) - int(act[i])) > 2)
+                throw std::runtime_error("2-cascade flat floor self-shadowed");
+
+        // Planar water reflection + local reflection probe + SSAO smoke & pixel check.
+        struct WaterAoScene : Scene {
+            void build() override {}
+        } ws;
+        ws.rig.camera.position = {0, 2.2, 6.5};
+        ws.rig.camera.yaw = 0;
+        ws.rig.camera.pitch = -.28;
+        ws.lighting.sunIntensity = 1.f;
+        auto &water = ws.spawn("Water", {0, 0, 0});
+        water.transform.scale = {8, 1, 8};
+        water.mesh = MeshComponent{PrimitiveFactory::createPlane()};
+        water.mesh->material = MaterialAsset::water();
+        // Bright red-magenta tower standing above the water.
+        auto &tower = ws.spawn("Tower", {0, 2.5, -2.5});
+        tower.transform.scale = {1.5, 2.5, .4};
+        tower.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 0, .6}, 2.5f};
+        auto &probe = ws.spawn("Probe", {0, 2, 0});
+        probe.reflectionProbe = ReflectionProbeComponent{12.f, 1.f, true};
+
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({200, 150}, {200, 150}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        rt.bind();
+        renderer.render(ws.rig.camera, {}, fs, 3, false, &ws);
+        ws.lighting.post.ambientOcclusion = true;
+        ws.lighting.post.aoIntensity = .8f;
+        present.run(rt, 0, fs, ws.rig.projection, ws.lighting.post, false);
+        std::vector<GLubyte> waterBuf(200 * 150 * 4);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(0, 0, 200, 150, GL_RGBA, GL_UNSIGNED_BYTE, waterBuf.data());
+        // Sample lower-center water area where the tower reflection appears.
+        int maxRed = 0;
+        for (int y = 10; y < 70; ++y) {
+            for (int x = 70; x < 130; ++x) {
+                auto *p = &waterBuf[(size_t(y) * 200 + size_t(x)) * 4];
+                if (p[0] > p[1] + 25)
+                    maxRed = std::max(maxRed, int(p[0]));
+            }
+        }
+        if (maxRed < 70)
+            throw std::runtime_error("Planar water failed to reflect tower above it");
+        if (probe.reflectionProbe->dirty)
+            throw std::runtime_error("Local reflection probe was not captured");
+    }
+    if (glGetError() != GL_NO_ERROR)
+        throw std::runtime_error("OpenGL error during Milestones B-E checks");
+    std::cout << "PASS Milestones B-E checks: HDR/sRGB ramp, MSAA/FXAA, procedural PBR, "
+                 "influence lights & spotlights, bloom, 2 cascades, local probe, planar water & "
+                 "SSAO\n";
+}
 void lightingChecks(GlFunctions &gl) {
     struct Stage : Scene {void build() override {}} stage;
     Renderer renderer(gl);
@@ -283,6 +588,7 @@ int main() {
         gl.FramebufferTexture2D=attachment;
         lightingChecks(gl);
         presentationChecks(gl);
+        advancedGraphicsChecks(gl);
         WorldState world;
         TemporalEngine time;
         {

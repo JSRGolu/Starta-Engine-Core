@@ -1,17 +1,28 @@
 #pragma once
 #include "core/Math.hpp"
+#include "render/PostSettings.hpp"
 namespace starta {
 /// Direction points from a surface toward the sun. Shadow range is the half-width in world units.
 struct SceneLighting {
-    Vec3 sunDirection{-.6,.82,.35};
-    Vec3 sunColor{1,.91,.78};
-    float sunIntensity=.83f;
-    Vec3 ambient{.24,.29,.36};
-    bool shadows=true;
-    float shadowRange=48;
-    Vec3 groundFill{.09,.075,.065};
+    Vec3 sunDirection{-.6, .82, .35};
+    Vec3 sunColor{1, .91, .78};
+    float sunIntensity = .83f;
+    Vec3 ambient{.24, .29, .36};
+    bool shadows = true;
+    float shadowRange = 48;
+    Vec3 groundFill{.09, .075, .065};
     // Linear-light environment colors. Horizon also supplies the fog color.
-    Vec3 horizonColor{.48,.57,.60}, zenithColor{.12,.30,.48};
-    float fogDistanceScale=1.f;
+    Vec3 horizonColor{.48, .57, .60}, zenithColor{.12, .30, .48};
+    float fogDistanceScale = 1.f;
+    // Milestone D: scalable shadow map resolution and procedural sky environment reflections.
+    unsigned shadowResolution = 1024;
+    float environmentReflections = 1.f;
+    // Milestone E: opt-in two stabilized shadow cascades (for first-person views) and planar water
+    // reflection update cadence (1 = every frame).
+    int shadowCascades = 1;
+    float shadowNearRange = 14.f;
+    unsigned planarReflectionInterval = 1;
+    // Milestone B/D/E: exposure, tone mapping, optional bloom, AO and color grading.
+    PostSettings post;
 };
-}
+} // namespace starta

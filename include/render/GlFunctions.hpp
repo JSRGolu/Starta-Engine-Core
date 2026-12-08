@@ -55,6 +55,12 @@ class GlFunctions {
     STARTA_GL(GLint, GetUniformLocation, GLuint, const char *);
     STARTA_GL(void, Uniform3f, GLint, GLfloat, GLfloat, GLfloat);
     STARTA_GL(void, Uniform1f, GLint, GLfloat);
+    STARTA_GL(void, Uniform2f, GLint, GLfloat, GLfloat);
+    STARTA_GL(void, Uniform4f, GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+    STARTA_GL(void, DisableVertexAttribArray, GLuint);
+    STARTA_GL(void, VertexAttrib2f, GLuint, GLfloat, GLfloat);
+    STARTA_GL(void, GenerateMipmap, GLenum);
+    STARTA_GL(const GLubyte *, GetStringi, GLenum, GLuint);
     // Off-screen scene targets and GPU timing (core in OpenGL 3.3).
     STARTA_GL(void, GenRenderbuffers, GLsizei, GLuint *);
     STARTA_GL(void, DeleteRenderbuffers, GLsizei, const GLuint *);
@@ -75,8 +81,14 @@ inline constexpr GLenum ArrayBuffer = 0x8892, StaticDraw = 0x88e4, DynamicDraw =
 inline constexpr GLenum FramebufferTarget = 0x8D40, ReadFramebuffer = 0x8CA8,
                         DrawFramebuffer = 0x8CA9, DrawFramebufferBinding = 0x8CA6,
                         ReadFramebufferBinding = 0x8CAA, RenderbufferTarget = 0x8D41,
-                        ColorAttachment0 = 0x8CE0, DepthAttachment = 0x8D00,
-                        FramebufferComplete = 0x8CD5, DepthComponent24 = 0x81A6,
-                        TimeElapsed = 0x88BF, QueryResult = 0x8866,
-                        QueryResultAvailable = 0x8867;
+                        RenderbufferBinding = 0x8CA7, ColorAttachment0 = 0x8CE0,
+                        DepthAttachment = 0x8D00, FramebufferComplete = 0x8CD5,
+                        DepthComponent24 = 0x81A6, Rgba16F = 0x881A, HalfFloat = 0x140B,
+                        Srgb8Alpha8 = 0x8C43,
+                        MaxSamples = 0x8D57, ClampToEdge = 0x812F, Texture0 = 0x84C0,
+                        TextureCubeMap = 0x8513, TextureCubeMapPositiveX = 0x8515,
+                        TextureCubeMapSeamless = 0x884F, ClipDistance0 = 0x3000,
+                        NumExtensions = 0x821D, TextureMaxAnisotropyExt = 0x84FE,
+                        MaxTextureMaxAnisotropyExt = 0x84FF, TimeElapsed = 0x88BF,
+                        QueryResult = 0x8866, QueryResultAvailable = 0x8867;
 } // namespace starta

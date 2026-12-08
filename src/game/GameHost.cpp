@@ -1,8 +1,10 @@
 #include "game/GameHost.hpp"
 #include "game/WindowSurface.hpp"
 #include "input/GameWindowInput.hpp"
+#include "render/DynamicScaler.hpp"
 #include "render/FrameStats.hpp"
 #include "render/HudOverlay.hpp"
+#include "render/PresentPass.hpp"
 #include "render/RenderTarget.hpp"
 #include "render/Renderer.hpp"
 #include <iomanip>
@@ -17,26 +19,30 @@ std::string fixed(double value, int digits) {
     return out.str();
 }
 std::string pixels(PixelSize s) { return std::to_string(s.x) + "X" + std::to_string(s.y); }
-void drawStats(HudCanvas &canvas, const FrameSize &f, const FrameStats &stats,
-               const GraphicsSettings &settings, bool vsync) {
+Antialiasing effectiveAa(Antialiasing requested, int maxSamples) {
+    if (requested == Antialiasing::Msaa4)
+        return maxSamples >= 4 ? Antialiasing::Msaa4
+                               : (maxSamples >= 2 ? Antialiasing::Msaa2 : Antialiasing::Off);
+    if (requested == Antialiasing::Msaa2)
+        return maxSamples >= 2 ? Antialiasing::Msaa2 : Antialiasing::Off;
+    return requested;
+}
+void drawStats(HudCanvas &canvas, const FrameSize &f, const FrameStats &stats, Antialiasing activeAa,
+               bool vsync, bool dynRes) {
     auto ms = [&](GpuPass p) { return fixed(stats.gpuMs(p), 2); };
     std::string lines[] = {
-        "SCENE " + std::to_string(int(std::lround(f.renderScale * 100))) + "%  " +
-            pixels(f.scene) + "   DRAWABLE " + pixels(f.drawable) + "   WINDOW " +
-            pixels(f.window) + "  X" + fixed(f.contentScale, 1),
+        "SCENE " + std::to_string(int(std::lround(f.renderScale * 100))) + "%" +
+            (dynRes ? " DYN" : "") + "  " + pixels(f.scene) + "   DRAWABLE " + pixels(f.drawable) +
+            "   WINDOW " + pixels(f.window) + "  X" + fixed(f.contentScale, 1),
         "FRAME " + fixed(stats.medianMs(), 1) + " MS   P95 " + fixed(stats.p95Ms(), 1) +
             "   GPU SHADOW " + ms(GpuPass::Shadow) + "  SCENE " + ms(GpuPass::Scene) +
-            "  UPSCALE " + ms(GpuPass::Present) + "  HUD " + ms(GpuPass::Hud),
-        "DRAWS " + std::to_string(stats.lastDrawCalls) + "   TARGET " +
-            fixed(double(stats.targetBytes) / (1 << 20), 1) + " MB   AA " +
-            name(Antialiasing::Off) +
-            (settings.antialiasing != Antialiasing::Off
-                 ? std::string(" (") + name(settings.antialiasing) + " IN MILESTONE B)"
-                 : std::string()) +
-            "   VSYNC " + (vsync ? "ON" : "OFF") + "   SHIFT F3 SCALE",
+            "  POST " + ms(GpuPass::Present) + "  HUD " + ms(GpuPass::Hud),
+        "DRAWS " + std::to_string(stats.lastDrawCalls) + "   TARGETS " +
+            fixed(double(stats.targetBytes) / (1 << 20), 1) + " MB   AA " + name(activeAa) +
+            "   VSYNC " + (vsync ? "ON" : "OFF") + "   SHIFT-F3 SCALE   F4 AA",
     };
     float y = float(f.window.y) - 86;
-    canvas.rect(16, y - 8, 610, 60, {.06, .07, .065});
+    canvas.rect(16, y - 8, 660, 60, {.06, .07, .065});
     for (auto &line : lines) {
         canvas.text(24, y, line, 1, {.86, .93, .80});
         y += 16;
@@ -59,17 +65,23 @@ int GameHost::run(SceneManager &games, bool smoke) {
     const bool vsync = !smoke && settings.vsync;
     window.setVerticalSyncEnabled(vsync);
     window.setFramerateLimit(!smoke && !vsync ? settings.frameCap : 0);
+
     GlFunctions gl;
     HudOverlay hud(gl);
     RenderTarget target(gl); // Owned here so scene switches keep the allocation.
+    PresentPass present(gl);
     FrameStats stats(gl);
+    DynamicScaler scaler;
+    const int maxSamples = RenderTarget::maxSupportedSamples();
     GameWindowInput input(window);
     std::unique_ptr<Renderer> renderer;
+
     auto load = [&](size_t index) {
         input.release();
         games.load(index);
         renderer = std::make_unique<Renderer>(gl);
         renderer->stats = &stats;
+        renderer->linearOutput = true; // Render linear HDR for PresentPass.
         auto &s = games.scene();
         renderer->observe(s.terrain);
         for (auto &c : s.terrain.residents())
@@ -81,10 +93,14 @@ int GameHost::run(SceneManager &games, bool smoke) {
         selector += std::to_string(i + 1) + " " + games.title(i) + "    ";
     selector += "R RESTART";
     load(0);
+    scaler.reset(settings.resolvedScale(1));
+
     sf::Clock clock;
     unsigned frameNumber = 0;
     bool overlay = false;
-    std::optional<float> chosenScale; // Set by Shift+F3; otherwise follow the settings.
+    std::optional<float> chosenScale;
+    Antialiasing chosenAa = settings.antialiasing;
+
     for (;;) {
         auto frame = input.poll(games.scene().rig.mode == CameraMode::FirstPerson);
         if (frame.close)
@@ -97,6 +113,10 @@ int GameHost::run(SceneManager &games, bool smoke) {
                 while (k < GraphicsSettings::scales.size() && GraphicsSettings::scales[k] != current)
                     ++k;
                 chosenScale = GraphicsSettings::scales[(k + 1) % GraphicsSettings::scales.size()];
+                overlay = true;
+            }
+            if (frame.cycleAa) {
+                chosenAa = Antialiasing((int(chosenAa) + 1) % 4);
                 overlay = true;
             }
         }
@@ -112,7 +132,10 @@ int GameHost::run(SceneManager &games, bool smoke) {
         }
         auto &s = games.scene();
         double dt = clock.restart().asSeconds();
-        s.tick(smoke ? 1. / 60 : dt, frame.game);
+        double stepDt = smoke ? 1. / 60 : dt;
+        s.tick(stepDt, frame.game);
+        renderer->advanceTime(stepDt);
+
         auto size = window.getSize();
         if (!size.x || !size.y) {
             sf::sleep(sf::milliseconds(16));
@@ -122,32 +145,41 @@ int GameHost::run(SceneManager &games, bool smoke) {
         auto drawable = drawablePixels(window);
         PixelSize windowSize{size.x, size.y};
         float scale = settings.resolvedScale(double(drawable.x) / size.x);
+        if (settings.dynamicResolution && !chosenScale && !smoke) {
+            double gpuSceneMs = stats.gpuMs(GpuPass::Shadow) + stats.gpuMs(GpuPass::Scene) +
+                                stats.gpuMs(GpuPass::Present);
+            scale = scaler.update(gpuSceneMs, settings.targetGpuMs);
+        }
         if (chosenScale)
             scale = *chosenScale;
-        if (smoke) // Exercise every scale, including the direct 100% path.
+
+        Antialiasing activeAa = effectiveAa(chosenAa, maxSamples);
+        if (smoke) {
             scale = GraphicsSettings::scales[(frameNumber / 10) % GraphicsSettings::scales.size()];
+            activeAa = effectiveAa(Antialiasing((frameNumber / 20) % 4), maxSamples);
+        }
         auto frameSize = FrameSize::make(windowSize, drawable, scale);
-        // At full scale the world is drawn straight into the window, exactly as before.
-        bool offscreen = frameSize.scene != frameSize.drawable;
-        target.resize(offscreen ? frameSize.scene : PixelSize{});
-        if (offscreen)
-            target.bind();
-        else
-            gl.BindFramebuffer(DrawFramebuffer, 0);
+
+        // Render linear HDR world into the (optionally multisampled) scene target.
+        target.resize(frameSize.scene, msaaSamples(activeAa), true);
+        target.bind();
         renderer->cleanup(8);
         renderer->render(s.rig.camera, {}, frameSize, 3, false, &s);
-        if (offscreen) {
-            stats.begin(GpuPass::Present);
-            target.present(0, frameSize.drawable);
-        }
+
+        stats.begin(GpuPass::Present);
+        target.resolve(s.lighting.post.ambientOcclusion);
+        present.run(target, 0, frameSize, s.rig.projection, s.lighting.post,
+                    activeAa == Antialiasing::Fxaa);
+
         gl.BindFramebuffer(DrawFramebuffer, 0);
         stats.begin(GpuPass::Hud);
         HudCanvas canvas;
         s.drawHud(canvas);
         canvas.text(24, float(size.y) - 16, selector, 1, {.94, .95, .86});
-        stats.targetBytes = target.bytes();
+        stats.targetBytes = target.bytes() + present.bytes() + renderer->auxTargetBytes();
         if (overlay)
-            drawStats(canvas, frameSize, stats, settings, vsync);
+            drawStats(canvas, frameSize, stats, activeAa, vsync,
+                      settings.dynamicResolution && !chosenScale);
         hud.draw(canvas, frameSize);
         stats.end();
         window.display();
@@ -163,8 +195,8 @@ int GameHost::run(SceneManager &games, bool smoke) {
         }
     }
     if (smoke)
-        std::cout << "PASS native scene host: 90 rendered frames at 100/85/75/50% scale, two "
-                     "scene transitions, GL_NO_ERROR\n";
+        std::cout << "PASS native scene host: 90 HDR frames across 100/85/75/50% scale and "
+                     "Off/MSAA2/MSAA4/FXAA, two scene transitions, GL_NO_ERROR\n";
     return 0;
 }
 } // namespace starta

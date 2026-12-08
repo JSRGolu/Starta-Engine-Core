@@ -3,6 +3,7 @@
 #include "scene/ColliderComponent.hpp"
 #include "scene/MeshComponent.hpp"
 #include "scene/PointLightComponent.hpp"
+#include "scene/ReflectionProbeComponent.hpp"
 #include "scene/RigidBodyComponent.hpp"
 #include "scene/TransformComponent.hpp"
 #include <optional>
@@ -22,6 +23,7 @@ class Entity {
     std::string name;
     TransformComponent transform;
     std::optional<PointLightComponent> pointLight;
+    std::optional<ReflectionProbeComponent> reflectionProbe;
     std::optional<MeshComponent> mesh;
     std::optional<RigidBodyComponent> body;
     std::optional<ColliderComponent> collider;

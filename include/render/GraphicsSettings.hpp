@@ -3,11 +3,14 @@
 #include <cmath>
 namespace starta {
 enum class WindowMode { Windowed, Fullscreen };
-/// Requested edge smoothing. Milestone A renders every mode as Off and reports that.
+/// Requested edge smoothing.
 enum class Antialiasing { Off, Msaa2, Msaa4, Fxaa };
 inline const char *name(Antialiasing a) {
     constexpr const char *names[] = {"OFF", "MSAA 2X", "MSAA 4X", "FXAA"};
     return names[int(a)];
+}
+inline int msaaSamples(Antialiasing a) {
+    return a == Antialiasing::Msaa4 ? 4 : a == Antialiasing::Msaa2 ? 2 : 1;
 }
 /// Presentation choices a game passes to GameHost. Simulation always runs at a fixed 60 Hz,
 /// independent of these settings.
@@ -23,6 +26,8 @@ struct GraphicsSettings {
     Antialiasing antialiasing = Antialiasing::Off;
     bool vsync = true;
     unsigned frameCap = 0;                // frames per second when VSync is off; 0 = uncapped
+    bool dynamicResolution = false;       // opt-in GPU-timed scale adjustment (Milestone E)
+    float targetGpuMs = 10.f;             // GPU pass budget when dynamicResolution is enabled
 #ifdef NDEBUG
     bool debugOverlay = false;            // F3 frame stats and render-scale cycling
 #else

@@ -21,5 +21,7 @@ class ShaderProgram {
     void integer(const char *, GLint) const;
     void uniform(const char *, Vec3) const;
     void uniform(const char *, float) const;
+    void uniform(const char *, float, float) const;
+    void uniform(const char *, float, float, float, float) const;
 };
 } // namespace starta

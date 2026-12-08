@@ -30,6 +30,9 @@ void Scene::startScripts() {
 }
 void Scene::fixed(double dt) {
     startScripts();
+    for (auto &e : objects)
+        if (e->active() && e->body)
+            e->transform.snapshot();
     auto count = objects.size();
     for (size_t i = 0; i < count; ++i) {
         auto &e = *objects[i];
@@ -54,8 +57,11 @@ void Scene::tick(double dt, const GameInput &frame) {
             e.script->onUpdate(dt);
     }
     clock.advance(dt, [&](double step) { fixed(step); });
-    if (auto target = find(cameraTarget))
-        rig.follow(target->transform.position, dt);
+    if (auto target = find(cameraTarget)) {
+        auto pos = interpolateTransforms ? target->transform.interpolated(clock.alpha()).position
+                                         : target->transform.position;
+        rig.follow(pos, dt);
+    }
     std::erase_if(objects, [](const auto &e) { return !e->active(); });
 }
 } // namespace starta

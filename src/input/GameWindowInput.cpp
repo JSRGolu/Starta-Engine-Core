@@ -64,6 +64,9 @@ WindowFrame GameWindowInput::poll(bool fps) {
         case K::F3:
             (event.key.shift ? frame.cycleScale : frame.toggleStats) = true;
             break;
+        case K::F4:
+            frame.cycleAa = true;
+            break;
         default:
             break;
         }
