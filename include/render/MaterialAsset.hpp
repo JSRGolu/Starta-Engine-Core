@@ -32,6 +32,7 @@ struct MaterialAsset {
     TextureImagePtr customRoughness; // Optional authored linear roughness map (red channel)
     bool triplanar = false;          // Project texture in world space (avoids cliff stretching)
     bool planarReflection = false;   // Opt-in planar reflection surface (e.g. calm water)
+    bool doubleSided = false;        // Disable back-face culling for thin/open surfaces
 
     static std::shared_ptr<MaterialAsset> stone(Vec3 tint = {.78, .75, .70}) {
         auto m = std::make_shared<MaterialAsset>();

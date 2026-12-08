@@ -37,8 +37,15 @@ class GlFunctions {
     STARTA_GL(void, DeleteBuffers, GLsizei, const GLuint *);
     STARTA_GL(void, BindBuffer, GLenum, GLuint);
     STARTA_GL(void, BufferData, GLenum, std::ptrdiff_t, const void *, GLenum);
+    STARTA_GL(void, BufferSubData, GLenum, std::ptrdiff_t, std::ptrdiff_t, const void *);
     STARTA_GL(void, EnableVertexAttribArray, GLuint);
     STARTA_GL(void, VertexAttribPointer, GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
+    STARTA_GL(void, VertexAttribDivisor, GLuint, GLuint);
+    STARTA_GL(void, DrawArraysInstanced, GLenum, GLint, GLsizei, GLsizei);
+    STARTA_GL(void, DrawElementsInstanced, GLenum, GLsizei, GLenum, const void *, GLsizei);
+    STARTA_GL(GLuint, GetUniformBlockIndex, GLuint, const char *);
+    STARTA_GL(void, UniformBlockBinding, GLuint, GLuint, GLuint);
+    STARTA_GL(void, BindBufferBase, GLenum, GLuint, GLuint);
     STARTA_GL(GLuint, CreateShader, GLenum);
     STARTA_GL(void, ShaderSource, GLuint, GLsizei, const char *const *, const GLint *);
     STARTA_GL(void, CompileShader, GLuint);
@@ -77,7 +84,10 @@ class GlFunctions {
     STARTA_GL(void, GetQueryObjectui64v, GLuint, GLenum, std::uint64_t *);
 #undef STARTA_GL
 };
-inline constexpr GLenum ArrayBuffer = 0x8892, StaticDraw = 0x88e4, DynamicDraw = 0x88e8;
+inline constexpr GLenum ArrayBuffer = 0x8892, ElementArrayBuffer = 0x8893,
+                        UniformBuffer = 0x8A11, StreamDraw = 0x88E0, StaticDraw = 0x88e4,
+                        DynamicDraw = 0x88e8;
+inline constexpr GLuint InvalidUniformBlock = 0xFFFFFFFFu;
 inline constexpr GLenum FramebufferTarget = 0x8D40, ReadFramebuffer = 0x8CA8,
                         DrawFramebuffer = 0x8CA9, DrawFramebufferBinding = 0x8CA6,
                         ReadFramebufferBinding = 0x8CAA, RenderbufferTarget = 0x8D41,

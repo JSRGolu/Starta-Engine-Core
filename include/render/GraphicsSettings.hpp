@@ -28,6 +28,7 @@ struct GraphicsSettings {
     unsigned frameCap = 0;                // frames per second when VSync is off; 0 = uncapped
     bool dynamicResolution = false;       // opt-in GPU-timed scale adjustment (Milestone E)
     float targetGpuMs = 10.f;             // GPU pass budget when dynamicResolution is enabled
+    bool depthPrePass = false;            // opt-in Z pre-pass for dense scenes with heavy overdraw
 #ifdef NDEBUG
     bool debugOverlay = false;            // F3 frame stats and render-scale cycling
 #else

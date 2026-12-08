@@ -5,21 +5,27 @@
 #include "physics/PhysicsEngine.hpp"
 #include "render/CameraRig.hpp"
 #include "scene/Entity.hpp"
-#include "scene/SceneLighting.hpp"
 #include "scene/ProceduralWorld.hpp"
+#include "scene/SceneLighting.hpp"
 #include <set>
+#include <unordered_map>
 namespace starta {
-/// Owns entities, contact history, fixed clock and optional streamed terrain.
+/// Owns entities, parent-child hierarchy, contact history, fixed clock and optional streamed terrain.
 class Scene {
+    friend class Entity;
     using Pair = std::pair<std::uint64_t, std::uint64_t>;
     using Contacts = std::set<Pair>;
     std::vector<std::unique_ptr<Entity>> objects;
+    std::unordered_map<std::uint64_t, std::size_t> idIndex;
     Contacts previous;
     std::uint64_t next = 1;
     FixedClock clock;
     void startScripts();
     void fixed(double);
     void simulate(double);
+    void reparent(Entity &, std::uint64_t newParentId);
+    void destroySubtree(Entity &);
+    void compactDead();
 
   protected:
     virtual void onUpdate(double) {}
@@ -38,7 +44,12 @@ class Scene {
     GameInput input;
     double interpolationAlpha() const { return clock.alpha(); }
     Entity &spawn(std::string name, Vec3 position = {});
+    /// O(1) lookup by entity ID. Returns nullptr if destroyed or unknown.
     Entity *find(std::uint64_t) const;
+    /// Resolves and caches the entity's world transform across any parent-child hierarchy.
+    /// Static subtrees are never recomputed. When `interpolated` is true, physics bodies
+    /// blend smoothly between 60 Hz ticks and propagate down to children.
+    WorldTransform worldTransform(const Entity &, bool interpolated = false) const;
     const auto &entities() const { return objects; }
     void enableWorld(Seeds seeds = {}, int radius = 3, int budget = 2);
     void tick(double dt, const GameInput &);

@@ -20,6 +20,12 @@ class FrameStats {
 
   public:
     unsigned drawCalls = 0, lastDrawCalls = 0;
+    unsigned shadowDrawCalls = 0, lastShadowDrawCalls = 0;
+    unsigned instancedBatches = 0, lastInstancedBatches = 0;
+    unsigned renderedInstances = 0, lastRenderedInstances = 0;
+    unsigned renderedTriangles = 0, lastRenderedTriangles = 0;
+    unsigned culledEntities = 0, lastCulledEntities = 0;
+    unsigned culledChunks = 0, lastCulledChunks = 0;
     std::size_t targetBytes = 0;
     explicit FrameStats(GlFunctions &);
     ~FrameStats();

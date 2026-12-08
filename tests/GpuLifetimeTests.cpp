@@ -495,6 +495,134 @@ void advancedGraphicsChecks(GlFunctions &gl) {
                  "influence lights & spotlights, bloom, 2 cascades, local probe, planar water & "
                  "SSAO\n";
 }
+void milestone1Checks(GlFunctions &gl) {
+    // 1. Auto-instancing + explicit InstancedMeshComponent + frustum culling telemetry.
+    {
+        struct BatchScene : Scene {
+            void build() override {}
+        } stage;
+        stage.rig.camera.position = {0, 0, 0};
+        stage.rig.camera.yaw = stage.rig.camera.pitch = 0; // Looks along -Z.
+        stage.lighting.shadows = false;
+        auto cube = PrimitiveFactory::createCube();
+        auto mat = MaterialAsset::stone();
+        for (int i = 0; i < 200; ++i) {
+            auto &front = stage.spawn("Front", {(i % 20 - 10) * .6, (i / 20 - 5) * .6, -12});
+            front.transform.scale = {.2, .2, .2};
+            front.mesh = MeshComponent{cube};
+            front.mesh->material = mat;
+
+            auto &back = stage.spawn("Back", {(i % 20 - 10) * .6, (i / 20 - 5) * .6, 12});
+            back.transform.scale = {.2, .2, .2};
+            back.mesh = MeshComponent{cube};
+            back.mesh->material = mat;
+        }
+        auto &scatter = stage.spawn("Scatter", {0, 0, 0});
+        scatter.instancedMesh.emplace();
+        scatter.instancedMesh->asset = PrimitiveFactory::createSphere();
+        scatter.instancedMesh->material = MaterialAsset::metal();
+        for (int i = 0; i < 400; ++i)
+            scatter.instancedMesh->add({(i % 20 - 10) * .5, (i / 20 - 10) * .5, -16},
+                                       {.15, .15, .15});
+
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        FrameStats stats(gl);
+        renderer.stats = &stats;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({200, 150}, {200, 150}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        stats.beginFrame();
+        rt.bind();
+        renderer.render(stage.rig.camera, {}, fs, 3, false, &stage);
+        present.run(rt, 0, fs, stage.rig.projection, stage.lighting.post, false);
+        stats.endFrame(1.0);
+        // 200 front cubes + 400 scattered spheres = 600 visible instances in just 2 draw calls;
+        // 200 back cubes culled by the 6-plane camera frustum!
+        if (stats.culledEntities < 200)
+            throw std::runtime_error("Frustum culling missed entities behind camera");
+        if (stats.drawCalls > 4 || stats.instancedBatches != 2 || stats.renderedInstances < 500)
+            throw std::runtime_error("Auto-instancing / InstancedMeshComponent failed to batch");
+    }
+
+    // 2. Back-face culling, doubleSided opt-out, negative-scale winding & depth pre-pass.
+    {
+        struct CullScene : Scene {
+            void build() override {}
+        } stage;
+        stage.rig.camera.position = {0, -3, 0};
+        stage.rig.camera.yaw = 0;
+        stage.rig.camera.pitch = pi / 2; // Look straight UP at the underside of a plane at y=0.
+        stage.lighting.sunIntensity = 0;
+        stage.lighting.ambient = stage.lighting.groundFill = stage.lighting.horizonColor =
+            stage.lighting.zenithColor = {0, 0, 0};
+        auto &plane = stage.spawn("Ceiling", {0, 0, 0});
+        plane.transform.scale = {4, 1, 4};
+        plane.mesh = MeshComponent{PrimitiveFactory::createPlane(), {0, 1, 0}, 3.f, true, false};
+
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        auto sampleCenter = [&] {
+            rt.bind();
+            renderer.render(stage.rig.camera, {}, fs, 3, false, &stage);
+            present.run(rt, 0, fs, stage.rig.projection, stage.lighting.post, false);
+            std::array<GLubyte, 4> px{};
+            gl.BindFramebuffer(ReadFramebuffer, 0);
+            glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            return px;
+        };
+        plane.mesh->doubleSided = false;
+        auto culledPx = sampleCenter();
+        plane.mesh->doubleSided = true;
+        auto visiblePx = sampleCenter();
+        if (culledPx[1] > 10 || visiblePx[1] < 150)
+            throw std::runtime_error("Back-face culling / doubleSided check failed");
+
+        // Negative-scale mirrored cube + hierarchical child placement + depthPrePass parity.
+        struct HierScene : Scene {
+            void build() override {}
+        } hs;
+        hs.rig.camera.position = {0, 0, 0};
+        hs.rig.camera.yaw = hs.rig.camera.pitch = 0;
+        hs.lighting.sunIntensity = 0;
+        hs.lighting.ambient = hs.lighting.groundFill = hs.lighting.horizonColor =
+            hs.lighting.zenithColor = {0, 0, 0};
+        auto &parent = hs.spawn("Parent", {0, 0, 0});
+        parent.transform.rotation.y = -pi / 2; // Maps local +X to world -Z (directly ahead).
+        auto &child = hs.spawn("Child", {5, 0, 0});
+        child.setParent(parent.id);
+        child.transform.scale = {-1, 1, 1}; // Negative X scale tests CW front-face flip!
+        child.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 0, 1}, 3.f, true, false};
+
+        auto renderHier = [&](bool prePass) {
+            renderer.depthPrePass = prePass;
+            rt.bind();
+            renderer.render(hs.rig.camera, {}, fs, 3, false, &hs);
+            present.run(rt, 0, fs, hs.rig.projection, hs.lighting.post, false);
+            std::array<GLubyte, 4> px{};
+            gl.BindFramebuffer(ReadFramebuffer, 0);
+            glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            return px;
+        };
+        auto pNoPre = renderHier(false);
+        auto pPre = renderHier(true);
+        if (pNoPre[0] < 150 || pNoPre[2] < 150)
+            throw std::runtime_error("Negative-scale hierarchical child was not visible");
+        if (std::abs(int(pNoPre[0]) - int(pPre[0])) > 1)
+            throw std::runtime_error("Depth pre-pass disagreed with standard color pass");
+    }
+
+    if (glGetError() != GL_NO_ERROR)
+        throw std::runtime_error("OpenGL error during v0.3 Milestone 1 checks");
+    std::cout << "PASS v0.3 Milestone 1 checks: frustum culling, auto-instancing & "
+                 "InstancedMeshComponent, back-face/doubleSided/negative-scale, hierarchy render & "
+                 "depth pre-pass\n";
+}
 void lightingChecks(GlFunctions &gl) {
     struct Stage : Scene {void build() override {}} stage;
     Renderer renderer(gl);
@@ -589,6 +717,7 @@ int main() {
         lightingChecks(gl);
         presentationChecks(gl);
         advancedGraphicsChecks(gl);
+        milestone1Checks(gl);
         WorldState world;
         TemporalEngine time;
         {

@@ -50,6 +50,11 @@ GLint ShaderProgram::location(const char *key) const {
     locations.emplace(key, value);
     return value;
 }
+void ShaderProgram::bindUniformBlock(const char *blockName, GLuint binding) const {
+    GLuint idx = gl.GetUniformBlockIndex(program, blockName);
+    if (idx != InvalidUniformBlock)
+        gl.UniformBlockBinding(program, idx, binding);
+}
 void ShaderProgram::integer(const char *key, GLint v) const {
     gl.Uniform1i(location(key),v);
 }

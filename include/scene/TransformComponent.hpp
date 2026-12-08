@@ -1,6 +1,26 @@
 #pragma once
 #include "core/Math.hpp"
+#include <algorithm>
+#include <cmath>
 namespace starta {
+/// Double-precision world translation plus 3x3 linear basis (rotation + scale columns).
+/// Handles arbitrarily nested parent-child rotations and non-uniform scales without Euler drift.
+struct WorldTransform {
+    Vec3 position{};
+    Vec3 col0{1, 0, 0}, col1{0, 1, 0}, col2{0, 0, 1};
+
+    Vec3 transformPoint(Vec3 local) const {
+        return position + col0 * local.x + col1 * local.y + col2 * local.z;
+    }
+    Vec3 transformVector(Vec3 v) const { return col0 * v.x + col1 * v.y + col2 * v.z; }
+    double determinant() const { return dot(col0, cross(col1, col2)); }
+    double maxAxisScale() const { return std::max({length(col0), length(col1), length(col2)}); }
+    static WorldTransform compose(const WorldTransform &parent, const WorldTransform &local) {
+        return {parent.transformPoint(local.position), parent.transformVector(local.col0),
+                parent.transformVector(local.col1), parent.transformVector(local.col2)};
+    }
+};
+
 /// Euler angles in radians: pitch about X, heading about Y, roll about local Z.
 struct TransformComponent {
     Vec3 position{}, rotation{}, scale{1, 1, 1};
@@ -27,5 +47,9 @@ struct TransformComponent {
     }
     Vec3 forward() const;
     Vec3 right() const;
+    WorldTransform toWorld() const {
+        auto r = right(), f = forward(), u = cross(r, f);
+        return {position, r * scale.x, u * scale.y, f * (-scale.z)};
+    }
 };
 } // namespace starta

@@ -1,17 +1,143 @@
 #include "scene/Scene.hpp"
+#include <algorithm>
+#include <stdexcept>
 namespace starta {
-Scene::~Scene() { objects.clear(); }
+Scene::~Scene() {
+    objects.clear();
+    idIndex.clear();
+}
 Entity &Scene::spawn(std::string name, Vec3 position) {
-    auto e = std::unique_ptr<Entity>(new Entity(*this, next++, std::move(name)));
+    auto id = next++;
+    auto e = std::unique_ptr<Entity>(new Entity(*this, id, std::move(name)));
     e->transform.position = position;
+    idIndex.emplace(id, objects.size());
     objects.push_back(std::move(e));
     return *objects.back();
 }
 Entity *Scene::find(std::uint64_t id) const {
-    for (auto &e : objects)
-        if (e->active() && e->id == id)
-            return e.get();
-    return nullptr;
+    auto it = idIndex.find(id);
+    if (it == idIndex.end())
+        return nullptr;
+    auto *e = objects[it->second].get();
+    return e->active() ? e : nullptr;
+}
+void Scene::reparent(Entity &child, std::uint64_t newParentId) {
+    if (child.parentEntity == newParentId)
+        return;
+    if (newParentId == child.id)
+        throw std::invalid_argument("Entity cannot be its own parent");
+    Entity *newParent = nullptr;
+    if (newParentId != 0) {
+        newParent = find(newParentId);
+        if (!newParent)
+            throw std::invalid_argument("Parent entity does not exist");
+        // Walk ancestors to prevent cycles.
+        for (const Entity *cur = newParent; cur != nullptr; cur = find(cur->parentEntity)) {
+            if (cur->id == child.id)
+                throw std::invalid_argument("Cyclic entity hierarchy");
+            if (cur->parentEntity == 0)
+                break;
+        }
+    }
+    if (auto *oldParent = find(child.parentEntity)) {
+        auto &kids = oldParent->childEntities;
+        kids.erase(std::remove(kids.begin(), kids.end(), child.id), kids.end());
+    }
+    child.parentEntity = newParentId;
+    if (newParent)
+        newParent->childEntities.push_back(child.id);
+    child.worldInitialized = false;
+}
+void Scene::destroySubtree(Entity &root) {
+    if (!root.alive)
+        return;
+    // Detach root from its parent (if parent is still alive).
+    if (auto *p = find(root.parentEntity)) {
+        auto &kids = p->childEntities;
+        kids.erase(std::remove(kids.begin(), kids.end(), root.id), kids.end());
+    }
+    // Iteratively cascade-destroy every descendant.
+    std::vector<Entity *> stack{&root};
+    while (!stack.empty()) {
+        Entity *cur = stack.back();
+        stack.pop_back();
+        if (!cur->alive)
+            continue;
+        cur->alive = false;
+        for (auto cid : cur->childEntities) {
+            if (auto it = idIndex.find(cid); it != idIndex.end()) {
+                auto *kid = objects[it->second].get();
+                if (kid->alive)
+                    stack.push_back(kid);
+            }
+        }
+        cur->childEntities.clear();
+        cur->parentEntity = 0;
+    }
+}
+void Scene::compactDead() {
+    size_t write = 0;
+    for (size_t read = 0; read < objects.size(); ++read) {
+        if (!objects[read]->active()) {
+            idIndex.erase(objects[read]->id);
+            continue;
+        }
+        if (write != read) {
+            objects[write] = std::move(objects[read]);
+            idIndex[objects[write]->id] = write;
+        }
+        ++write;
+    }
+    objects.resize(write);
+}
+WorldTransform Scene::worldTransform(const Entity &e, bool interpolated) const {
+    const double alpha = clock.alpha();
+    const bool useInterp = interpolated && interpolateTransforms && e.body.has_value();
+
+    // Fast cached path for non-interpolated queries (static subtrees pay zero trig/matrix work).
+    if (!useInterp) {
+        const Entity *parent = e.parentEntity ? find(e.parentEntity) : nullptr;
+        WorldTransform parentWorld{};
+        std::uint64_t parentVer = 0;
+        if (parent) {
+            parentWorld = worldTransform(*parent, interpolated);
+            parentVer = parent->worldVer;
+            // If an ancestor is a moving interpolated physics body, compose directly without
+            // overwriting the non-interpolated static cache.
+            if (interpolated && interpolateTransforms) {
+                bool ancestorInterp = false;
+                for (const Entity *cur = parent; cur; cur = cur->parentEntity ? find(cur->parentEntity) : nullptr) {
+                    if (cur->body.has_value() && cur->transform.hasPrevious) {
+                        ancestorInterp = true;
+                        break;
+                    }
+                }
+                if (ancestorInterp)
+                    return WorldTransform::compose(parentWorld, e.transform.toWorld());
+            }
+        }
+        const auto &tr = e.transform;
+        bool dirty = !e.worldInitialized || e.cachedPos != tr.position ||
+                     e.cachedRot != tr.rotation || e.cachedScale != tr.scale ||
+                     e.cachedParentVersion != parentVer;
+        if (dirty) {
+            WorldTransform local = tr.toWorld();
+            e.cachedWorld = parent ? WorldTransform::compose(parentWorld, local) : local;
+            e.cachedPos = tr.position;
+            e.cachedRot = tr.rotation;
+            e.cachedScale = tr.scale;
+            e.cachedParentVersion = parentVer;
+            e.worldInitialized = true;
+            ++e.worldVer;
+        }
+        return e.cachedWorld;
+    }
+
+    // Interpolated physics entity path.
+    WorldTransform local = e.transform.interpolated(alpha).toWorld();
+    if (const Entity *parent = e.parentEntity ? find(e.parentEntity) : nullptr)
+        return WorldTransform::compose(worldTransform(*parent, true), local);
+    return local;
 }
 void Scene::enableWorld(Seeds seeds, int radius, int budget) {
     if (procedural)
@@ -22,9 +148,17 @@ void Scene::startScripts() {
     auto count = objects.size();
     for (size_t i = 0; i < count; ++i) {
         auto &e = *objects[i];
-        if (e.active() && e.script && !e.script->started) {
-            e.script->started = true;
-            e.script->onStart();
+        if (!e.active())
+            continue;
+        auto sc = e.scripts.size();
+        for (size_t k = 0; k < sc; ++k) {
+            if (!e.active())
+                break;
+            auto &s = *e.scripts[k];
+            if (!s.started) {
+                s.started = true;
+                s.onStart();
+            }
         }
     }
 }
@@ -36,8 +170,16 @@ void Scene::fixed(double dt) {
     auto count = objects.size();
     for (size_t i = 0; i < count; ++i) {
         auto &e = *objects[i];
-        if (e.active() && e.script && e.script->started)
-            e.script->onFixedUpdate(dt);
+        if (!e.active())
+            continue;
+        auto sc = e.scripts.size();
+        for (size_t k = 0; k < sc; ++k) {
+            if (!e.active())
+                break;
+            auto &s = *e.scripts[k];
+            if (s.started)
+                s.onFixedUpdate(dt);
+        }
     }
     simulate(dt);
 }
@@ -53,15 +195,22 @@ void Scene::tick(double dt, const GameInput &frame) {
     auto count = objects.size();
     for (size_t i = 0; i < count; ++i) {
         auto &e = *objects[i];
-        if (e.active() && e.script && e.script->started)
-            e.script->onUpdate(dt);
+        if (!e.active())
+            continue;
+        auto sc = e.scripts.size();
+        for (size_t k = 0; k < sc; ++k) {
+            if (!e.active())
+                break;
+            auto &s = *e.scripts[k];
+            if (s.started)
+                s.onUpdate(dt);
+        }
     }
     clock.advance(dt, [&](double step) { fixed(step); });
     if (auto target = find(cameraTarget)) {
-        auto pos = interpolateTransforms ? target->transform.interpolated(clock.alpha()).position
-                                         : target->transform.position;
+        auto pos = worldTransform(*target, interpolateTransforms).position;
         rig.follow(pos, dt);
     }
-    std::erase_if(objects, [](const auto &e) { return !e->active(); });
+    compactDead();
 }
 } // namespace starta

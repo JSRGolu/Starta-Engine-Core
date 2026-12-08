@@ -18,6 +18,9 @@ class ShaderProgram {
     void use() const {
         gl.UseProgram(program);
     }
+    GLuint handle() const { return program; }
+    GLint uniformLocation(const char *key) const { return location(key); }
+    void bindUniformBlock(const char *blockName, GLuint binding) const;
     void integer(const char *, GLint) const;
     void uniform(const char *, Vec3) const;
     void uniform(const char *, float) const;

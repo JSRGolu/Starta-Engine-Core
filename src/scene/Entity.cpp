@@ -1,9 +1,12 @@
 #include "scene/Entity.hpp"
+#include "scene/Scene.hpp"
 namespace starta {
 Scene &Behavior::scene() const { return entity().scene(); }
+void Entity::destroy() { parent.destroySubtree(*this); }
+void Entity::setParent(std::uint64_t newParentId) { parent.reparent(*this, newParentId); }
 RigidBody Entity::shape() const {
     RigidBody b;
-    b.position = transform.position;
+    b.position = parentEntity ? parent.worldTransform(*this, false).position : transform.position;
     b.inverseMass = 0;
     if (collider) {
         b.shape = collider->shape;

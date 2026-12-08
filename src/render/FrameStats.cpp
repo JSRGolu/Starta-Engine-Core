@@ -29,7 +29,14 @@ void FrameStats::beginFrame() {
         pending[slot][p] = false;
     }
     lastDrawCalls = drawCalls;
-    drawCalls = 0;
+    lastShadowDrawCalls = shadowDrawCalls;
+    lastInstancedBatches = instancedBatches;
+    lastRenderedInstances = renderedInstances;
+    lastRenderedTriangles = renderedTriangles;
+    lastCulledEntities = culledEntities;
+    lastCulledChunks = culledChunks;
+    drawCalls = shadowDrawCalls = instancedBatches = renderedInstances = renderedTriangles =
+        culledEntities = culledChunks = 0;
 }
 void FrameStats::endFrame(double ms) {
     end();

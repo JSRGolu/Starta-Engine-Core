@@ -37,12 +37,17 @@ void drawStats(HudCanvas &canvas, const FrameSize &f, const FrameStats &stats, A
         "FRAME " + fixed(stats.medianMs(), 1) + " MS   P95 " + fixed(stats.p95Ms(), 1) +
             "   GPU SHADOW " + ms(GpuPass::Shadow) + "  SCENE " + ms(GpuPass::Scene) +
             "  POST " + ms(GpuPass::Present) + "  HUD " + ms(GpuPass::Hud),
-        "DRAWS " + std::to_string(stats.lastDrawCalls) + "   TARGETS " +
-            fixed(double(stats.targetBytes) / (1 << 20), 1) + " MB   AA " + name(activeAa) +
-            "   VSYNC " + (vsync ? "ON" : "OFF") + "   SHIFT-F3 SCALE   F4 AA",
+        "DRAWS " + std::to_string(stats.lastDrawCalls) + " (SHAD " +
+            std::to_string(stats.lastShadowDrawCalls) + " BATCH " +
+            std::to_string(stats.lastInstancedBatches) + ")  INST " +
+            std::to_string(stats.lastRenderedInstances) + "  TRIS " +
+            std::to_string(stats.lastRenderedTriangles / 1000) + "K  CULL " +
+            std::to_string(stats.lastCulledEntities) + "/" +
+            std::to_string(stats.lastCulledChunks) + "  AA " + name(activeAa) +
+            "  SHIFT-F3 SCALE  F4 AA",
     };
     float y = float(f.window.y) - 86;
-    canvas.rect(16, y - 8, 660, 60, {.06, .07, .065});
+    canvas.rect(16, y - 8, 720, 60, {.06, .07, .065});
     for (auto &line : lines) {
         canvas.text(24, y, line, 1, {.86, .93, .80});
         y += 16;
@@ -82,6 +87,7 @@ int GameHost::run(SceneManager &games, bool smoke) {
         renderer = std::make_unique<Renderer>(gl);
         renderer->stats = &stats;
         renderer->linearOutput = true; // Render linear HDR for PresentPass.
+        renderer->depthPrePass = settings.depthPrePass;
         auto &s = games.scene();
         renderer->observe(s.terrain);
         for (auto &c : s.terrain.residents())

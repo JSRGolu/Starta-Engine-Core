@@ -5,6 +5,7 @@
 #include "render/Camera.hpp"
 #include "render/FrameSize.hpp"
 #include "render/FrameStats.hpp"
+#include "render/Frustum.hpp"
 #include "render/GpuMesh.hpp"
 #include "render/Projection.hpp"
 #include "render/RenderTarget.hpp"
@@ -14,12 +15,15 @@
 #include "render/TextureCache.hpp"
 #include "scene/MeshComponent.hpp"
 #include "scene/SceneLighting.hpp"
+#include "scene/TransformComponent.hpp"
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <vector>
 namespace starta {
-/// Manages streamed geometry, materials, shadows and reflections on the context thread and draws
-/// camera-relative frames.
+/// High-throughput OpenGL 3.3 Core renderer with 6-plane frustum culling, automatic and explicit
+/// GPU instancing, indexed meshes, UBO globals, back-face culling, and Early-Z sky rejection.
 class Scene;
 class Renderer {
     struct LightBasis {
@@ -29,33 +33,135 @@ class Renderer {
     struct Vec4Clip {
         float x = 0, y = 0, z = 0, w = 1;
     };
+    // Exact 80-byte per-instance GPU vertex payload (attributes 4..8, divisor 1).
+    struct InstanceGpu {
+        float col0[4];        // xyz = world col0, w = relOffset.x
+        float col1[4];        // xyz = world col1, w = relOffset.y
+        float col2[4];        // xyz = world col2, w = relOffset.z
+        float tintEm[4];      // rgb = combined tint, a = emission
+        float originProbe[4]; // xyz = worldOriginMod, w = localProbeBlend
+    };
+    // Exact 640-byte std140 UBO layout matching FrameBlock in LightingShaders.hpp.
+    struct FrameBlock {
+        float forwardAspect[4];
+        float rightFocal[4];
+        float projParams[4];
+        float sunDirTime[4];
+        float sunlightHorizon[4];
+        float ambientEnv[4];
+        float groundFillFlags[4];
+        float fogShadowFlags[4];
+        float clipPlane[4];
+        float lightX0SnapX[4];
+        float lightY0SnapY[4];
+        float lightZ0SnapZ[4];
+        float lightX1SnapX[4];
+        float lightY1SnapY[4];
+        float lightZ1SnapZ[4];
+        float lampPosRange[8][4];
+        float lampColInner[8][4];
+        float lampDirOuter[8][4];
+        float lightMeta[4];
+    };
+    struct SceneLocs {
+        GLint offset, col0, col1, col2, worldOriginMod, tint, emission, localProbeBlend;
+        GLint depthPass, instanced;
+        GLint roughness, metallic, uvScale;
+        GLint pbrEnabled, terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv,
+            planarWater;
+    };
+    struct DepthLocs {
+        GLint offset, col0, col1, col2, depthPass, instanced;
+    };
+    struct SkyLocs {
+        GLint forward, right, sunDirection, sunlight, horizonColor, zenithColor;
+        GLint aspect, focal, linearOutput;
+    };
+    struct BatchKey {
+        GpuMesh *mesh = nullptr;
+        GLuint albedoTex = 0, roughTex = 0;
+        float roughness = .85f, metallic = 0.f, uvScale = 1.f;
+        bool pbr = false, triplanar = false, doubleSided = false, flipped = false, isWater = false;
+        bool operator==(const BatchKey &) const = default;
+        bool operator<(const BatchKey &o) const;
+    };
+    struct ExtractedItem {
+        BatchKey key;
+        WorldTransform world;
+        Vec3 tint{1, 1, 1};
+        float emission = 0;
+        double boundRadius = 1;
+        double distSq = 0;
+        float maxDrawDist = 0, shadowMaxDist = 0;
+        bool castsShadow = true;
+    };
+    struct InstanceCluster {
+        Vec3 center{};
+        double radius = 0;
+        std::size_t start = 0, count = 0;
+    };
+    struct CachedInstance {
+        WorldTransform world;
+        Vec3 tint{1, 1, 1};
+        float emission = 0;
+        double boundRadius = 1;
+        bool flipped = false;
+    };
+    struct InstancedCache {
+        std::vector<CachedInstance> items;
+        std::vector<InstanceCluster> clusters;
+        WorldTransform lastEntityWorld{};
+        bool initialized = false;
+    };
+
     EventQueue retirements;
     std::vector<Subscription> connections;
     GlFunctions &gl;
     ShaderProgram scene, sky, depthOnly;
+    SceneLocs sceneLocs{};
+    DepthLocs depthLocs{};
+    SkyLocs skyLocs{};
+    GLuint frameUbo = 0, instanceVbo = 0;
+    std::size_t instanceVboCapacity = 0;
     ShadowMap shadowMap;
     SkyProbe skyProbe;
     TextureCache textures;
     RenderTarget planarTarget;
     std::map<std::uint64_t, std::unique_ptr<SkyProbe>> localProbes;
+    std::map<std::uint64_t, InstancedCache> instancedCaches;
     GpuMesh sphere, box, skyTriangle;
     std::map<MeshAsset, GpuMesh, std::owner_less<MeshAsset>> assets;
     std::unordered_map<Coord, GpuMesh, CoordHash> tiles;
+    // Reusable per-frame scratch buffers (zero per-frame heap churn after warmup).
+    std::vector<ExtractedItem> frameItems;
+    std::vector<std::size_t> visibleIndices;
+    std::vector<InstanceGpu> instanceScratch;
+    struct DrawBatch {
+        BatchKey key;
+        std::size_t start = 0, count = 0;
+        double minDistSq = 0;
+    };
+    std::vector<DrawBatch> batchScratch;
+    std::vector<std::pair<double, std::pair<Coord, GpuMesh *>>> visibleChunks;
+
     std::uint64_t terrainSeed = 0;
     unsigned planarCounter = 0;
     bool hasPlanarImage = false;
     double elapsedTime = 0;
 
-    void draw(const GpuMesh &);
-    void uploadLights(const Camera &, Vec3 forward, const Scene *);
-    void drawGeometry(ShaderProgram &, const Camera &, std::span<const RigidBody>, const Scene *,
-                      bool depthPass, const LightBasis *cullBasis, bool skipPlanar,
-                      bool forcePbr, const SkyProbe *activeLocalProbe, Vec3 localProbePos,
-                      float localProbeRadius, float localProbeIntensity);
+    void resolveLocs();
+    GpuMesh &ensureAsset(const MeshAsset &);
+    void uploadInstances(std::span<const InstanceGpu>);
+    void populateLights(FrameBlock &, const Camera &, Vec3 forward, const Scene *);
+    void extractFrame(const Camera &, const Scene *, bool allowPbr);
+    void drawGeometry(const Camera &, std::span<const RigidBody>, const Scene *, int depthMode,
+                      const LightBasis *cullBasis, const Frustum *frustum, bool skipPlanar,
+                      bool forcePbr, bool recordStats, const SkyProbe *activeLocalProbe,
+                      Vec3 localProbePos, float localProbeRadius, float localProbeIntensity);
     void renderPass(const Camera &, Vec3 forward, Vec3 right, std::span<const RigidBody>,
                     PixelSize viewport, double aspect, const Projection &, int radius, bool wire,
                     const Scene *, bool outputLinear, bool allowPbr, bool skipPlanar,
-                    Vec4Clip clipPlane, bool useClipPlane, bool useShadows);
+                    Vec4Clip clipPlane, bool useClipPlane, bool useShadows, bool allowPrePass);
     void updateLocalProbes(const Scene *, std::span<const RigidBody>, int radius);
     void updatePlanarReflection(const Camera &, std::span<const RigidBody>, PixelSize sceneSize,
                                 double aspect, const Projection &, int radius, const Scene *,
@@ -66,12 +172,17 @@ class Renderer {
   public:
     SceneLighting defaultLighting; // Used by direct renderer clients without a Scene.
     Projection defaultProjection;  // Likewise; a Scene supplies rig.projection.
-    FrameStats *stats = nullptr;   // Optional pass timing and draw-call counting.
+    FrameStats *stats = nullptr;   // Optional pass timing and draw/cull telemetry.
     /// When true, sky and geometry output linear HDR values (for PresentPass) and enable PBR.
     /// Defaults to false so direct Renderer::render() callers remain display-encoded.
     bool linearOutput = false;
+    /// Optional depth pre-pass for dense indoor/urban scenes with heavy fragment overdraw.
+    bool depthPrePass = false;
 
     explicit Renderer(GlFunctions &);
+    ~Renderer();
+    Renderer(const Renderer &) = delete;
+    Renderer &operator=(const Renderer &) = delete;
     void observe(WorldState &);
     void cleanup(std::size_t budget) { retirements.dispatch(budget); }
     void upload(Coord, const Mesh &);

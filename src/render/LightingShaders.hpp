@@ -5,37 +5,102 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec3 color;
 layout(location=3) in vec2 uv;
-uniform vec3 offset, scale, axisX, axisY, axisZ, forward, right;
-uniform vec3 lightX0, lightY0, lightZ0, snap0;
-uniform vec3 lightX1, lightY1, lightZ1, snap1;
-uniform vec3 worldOriginMod;
-uniform vec4 clipPlane;
-uniform float aspect, focal, depthScale, depthBias;
-uniform int depthPass;
-out vec3 p, surfaceNormal, localNormal, localPos, worldTexPos, albedo, shadowClip0, shadowClip1;
+layout(location=4) in vec4 instCol0;        // xyz = world col0, w = relOffset.x
+layout(location=5) in vec4 instCol1;        // xyz = world col1, w = relOffset.y
+layout(location=6) in vec4 instCol2;        // xyz = world col2, w = relOffset.z
+layout(location=7) in vec4 instTintEm;      // rgb = combined tint, a = emission
+layout(location=8) in vec4 instOriginProbe; // xyz = worldOriginMod, w = localProbeBlend
+
+layout(std140) uniform FrameBlock {
+    vec4 forwardAspect;
+    vec4 rightFocal;
+    vec4 projParams;
+    vec4 sunDirTime;
+    vec4 sunlightHorizon;
+    vec4 ambientEnv;
+    vec4 groundFillFlags;
+    vec4 fogShadowFlags;
+    vec4 clipPlane;
+    vec4 lightX0SnapX;
+    vec4 lightY0SnapY;
+    vec4 lightZ0SnapZ;
+    vec4 lightX1SnapX;
+    vec4 lightY1SnapY;
+    vec4 lightZ1SnapZ;
+    vec4 lampPosRange[8];
+    vec4 lampColInner[8];
+    vec4 lampDirOuter[8];
+    vec4 lightMeta;
+};
+
+uniform vec3 offset, col0, col1, col2, worldOriginMod, tint;
+uniform float emission, localProbeBlend;
+uniform int depthPass, instanced;
+
+out vec3 p, surfaceNormal, localNormal, localPos, worldTexPos, albedo, vTint, shadowClip0, shadowClip1;
 out vec2 fragUv;
-out float depth;
+out float depth, vEmission, vProbeBlend;
+
 void main() {
-    mat3 rotation = mat3(axisX, axisY, axisZ);
-    vec3 scaled = position * scale;
-    vec3 rotated = rotation * scaled;
-    p = rotated + offset;
+    vec3 c0, c1, c2, off, originMod;
+    if (instanced != 0) {
+        c0 = instCol0.xyz;
+        c1 = instCol1.xyz;
+        c2 = instCol2.xyz;
+        off = vec3(instCol0.w, instCol1.w, instCol2.w);
+        vTint = instTintEm.rgb;
+        vEmission = instTintEm.a;
+        originMod = instOriginProbe.xyz;
+        vProbeBlend = instOriginProbe.w;
+    } else {
+        c0 = col0;
+        c1 = col1;
+        c2 = col2;
+        off = offset;
+        vTint = tint;
+        vEmission = emission;
+        originMod = worldOriginMod;
+        vProbeBlend = localProbeBlend;
+    }
+
+    vec3 rotated = c0 * position.x + c1 * position.y + c2 * position.z;
+    p = rotated + off;
     gl_ClipDistance[0] = dot(vec4(p, 1.), clipPlane);
-    shadowClip0 = vec3(dot(p, lightX0), dot(p, lightY0), dot(p, lightZ0)) + snap0;
-    if (depthPass != 0) {
+
+    vec3 snap0 = vec3(lightX0SnapX.w, lightY0SnapY.w, lightZ0SnapZ.w);
+    shadowClip0 = vec3(dot(p, lightX0SnapX.xyz), dot(p, lightY0SnapY.xyz), dot(p, lightZ0SnapZ.xyz)) + snap0;
+    if (depthPass == 1) {
         gl_Position = vec4(shadowClip0, 1.);
         return;
     }
-    shadowClip1 = vec3(dot(p, lightX1), dot(p, lightY1), dot(p, lightZ1)) + snap1;
-    surfaceNormal = rotation * (normal / max(abs(scale), vec3(.0001)));
-    localNormal = normal;
-    localPos = scaled;
-    worldTexPos = rotated + worldOriginMod;
-    albedo = color;
-    fragUv = uv;
+
+    vec3 forward = forwardAspect.xyz;
+    float aspect = forwardAspect.w;
+    vec3 right = rightFocal.xyz;
+    float focal = rightFocal.w;
     depth = dot(p, forward);
     gl_Position = vec4(dot(p, right) * focal / aspect, dot(p, cross(right, forward)) * focal,
-                       depthScale * depth + depthBias, depth);
+                       projParams.x * depth + projParams.y, depth);
+    if (depthPass == 2) {
+        return;
+    }
+
+    vec3 snap1 = vec3(lightX1SnapX.w, lightY1SnapY.w, lightZ1SnapZ.w);
+    shadowClip1 = vec3(dot(p, lightX1SnapX.xyz), dot(p, lightY1SnapY.xyz), dot(p, lightZ1SnapZ.xyz)) + snap1;
+
+    // Exact cofactor normal matrix handles arbitrary nested rotations, non-uniform and negative scales.
+    vec3 adj0 = cross(c1, c2);
+    vec3 adj1 = cross(c2, c0);
+    vec3 adj2 = cross(c0, c1);
+    float det = dot(c0, adj0);
+    float invDet = det < 0. ? -1. / max(-det, 1e-12) : 1. / max(det, 1e-12);
+    surfaceNormal = (adj0 * normal.x + adj1 * normal.y + adj2 * normal.z) * invDet;
+
+    localNormal = normal;
+    localPos = position * vec3(length(c0), length(c1), length(c2));
+    worldTexPos = rotated + originMod;
+    albedo = color;
+    fragUv = uv;
 })";
 
 inline constexpr auto depthFragment = R"(#version 330 core
@@ -43,20 +108,37 @@ void main() {}
 )";
 
 inline constexpr auto fragment = R"(#version 330 core
-in vec3 p, surfaceNormal, localNormal, localPos, worldTexPos, albedo, shadowClip0, shadowClip1;
+layout(std140) uniform FrameBlock {
+    vec4 forwardAspect;
+    vec4 rightFocal;
+    vec4 projParams;
+    vec4 sunDirTime;
+    vec4 sunlightHorizon;
+    vec4 ambientEnv;
+    vec4 groundFillFlags;
+    vec4 fogShadowFlags;
+    vec4 clipPlane;
+    vec4 lightX0SnapX;
+    vec4 lightY0SnapY;
+    vec4 lightZ0SnapZ;
+    vec4 lightX1SnapX;
+    vec4 lightY1SnapY;
+    vec4 lightZ1SnapZ;
+    vec4 lampPosRange[8];
+    vec4 lampColInner[8];
+    vec4 lampDirOuter[8];
+    vec4 lightMeta;
+};
+
+in vec3 p, surfaceNormal, localNormal, localPos, worldTexPos, albedo, vTint, shadowClip0, shadowClip1;
 in vec2 fragUv;
-in float depth;
-uniform vec3 sunDirection, sunlight, ambient, groundFill, fogColor, tint;
+in float depth, vEmission, vProbeBlend;
+
 uniform sampler2D sunDepth0, sunDepth1;
 uniform sampler2D albedoMap, roughnessMap, detailMap, planarTex;
 uniform samplerCube skyEnv, localEnv;
-uniform vec2 invViewport;
-uniform float horizon, emission, roughness, metallic, uvScale, envIntensity, localProbeBlend, timeSec;
-uniform int shadowEnabled, cascadeCount, lightCount, linearOutput, pbrEnabled;
-uniform int terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv, planarWater;
-uniform vec3 lampPosition[8], lampColor[8], lampDir[8];
-uniform float lampRange[8];
-uniform vec2 lampCone[8];
+uniform float roughness, metallic, uvScale;
+uniform int pbrEnabled, terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv, planarWater;
 out vec4 pixel;
 
 const float PI = 3.14159265359;
@@ -92,11 +174,11 @@ float sampleCascade(sampler2D map, vec3 clip, vec3 dx, vec3 dy) {
         ivec2 tap = clamp(center + ivec2(x, y), ivec2(0), size - 1);
         vec2 delta = (vec2(tap) + .5) * texel - coord.xy;
         float receiver = coord.z + dot(slope, delta);
-        lit += weights[x + 1].x * weights[y + 1].y * step(receiver - .000012, texelFetch(map, tap, 0).r);
+        lit += weights[x + 1].x * weights[y + 1].y * step(receiver - .00005, texelFetch(map, tap, 0).r);
     }
     return lit;
 }
-float visibility(vec3 dx0, vec3 dy0, vec3 dx1, vec3 dy1) {
+float visibility(int shadowEnabled, int cascadeCount, vec3 dx0, vec3 dy0, vec3 dx1, vec3 dy1) {
     if (shadowEnabled == 0) return 1.;
     float edge0 = max(abs(shadowClip0.x), abs(shadowClip0.y));
     if (cascadeCount <= 1) {
@@ -131,16 +213,29 @@ vec3 evalBrdf(vec3 baseColor, vec3 N, vec3 V, vec3 L, float r, float m) {
 void main() {
     vec3 n = normalize(surfaceNormal);
     vec3 V = normalize(-p);
-    // Compute shadow derivatives in uniform control flow.
     vec3 dx0 = dFdx(shadowClip0), dy0 = dFdy(shadowClip0);
     vec3 dx1 = dFdx(shadowClip1), dy1 = dFdy(shadowClip1);
 
-    vec3 baseLinear = srgbToLinear(albedo) * srgbToLinear(tint);
+    vec3 sunDirection = sunDirTime.xyz;
+    float timeSec = sunDirTime.w;
+    vec3 sunlight = sunlightHorizon.xyz;
+    float horizon = sunlightHorizon.w;
+    vec3 ambient = ambientEnv.xyz;
+    float envIntensity = ambientEnv.w;
+    vec3 groundFill = groundFillFlags.xyz;
+    int linearOutput = int(groundFillFlags.w + .5);
+    vec3 fogColor = fogShadowFlags.xyz;
+    int sFlags = int(fogShadowFlags.w + .5);
+    int shadowEnabled = sFlags & 1;
+    int cascadeCount = sFlags >> 1;
+    int lightCount = int(lightMeta.x + .5);
+    vec2 invViewport = projParams.zw;
+
+    vec3 baseLinear = srgbToLinear(albedo) * srgbToLinear(vTint);
     float effRoughness = clamp(roughness, .04, 1.);
     float effMetallic = clamp(metallic, 0., 1.);
 
     if (terrainMode != 0) {
-        // World-aligned triplanar terrain blending grass, dirt/soil and steep cliff strata.
         vec3 grassCol = sampleTriplanar(albedoMap, worldTexPos, n, uvScale);
         vec3 cliffCol = sampleTriplanar(roughnessMap, worldTexPos, n, uvScale * .75);
         vec3 dirtCol = sampleTriplanar(detailMap, worldTexPos, n, uvScale * 1.05);
@@ -148,7 +243,6 @@ void main() {
         float dryW = smoothstep(.02, .24, albedo.r - albedo.g * .88);
         vec3 surface = mix(mix(grassCol, dirtCol, dryW), cliffCol, cliffW);
         float macro = .90 + .16 * sin(worldTexPos.x * .11) * cos(worldTexPos.z * .11);
-        // Normalize around mid-albedo so biome vertex tints guide hue while textures add detail.
         baseLinear *= mix(vec3(1.), surface * 1.45 * macro, .78);
         effRoughness = mix(.88, .82, cliffW);
     } else if (hasAlbedoMap != 0 || hasRoughnessMap != 0) {
@@ -168,20 +262,22 @@ void main() {
     }
 
     vec3 fill = mix(groundFill, ambient, clamp(.5 + .5 * n.y, 0., 1.));
-    float sunVis = visibility(dx0, dy0, dx1, dy1);
+    float sunVis = visibility(shadowEnabled, cascadeCount, dx0, dy0, dx1, dy1);
     vec3 lit;
     if (pbrEnabled == 0) {
         float incidence = max(dot(n, sunDirection), 0.);
         vec3 lighting = fill + sunlight * (incidence * sunVis);
         for (int i = 0; i < lightCount; ++i) {
-            vec3 delta = lampPosition[i] - p;
+            vec3 delta = lampPosRange[i].xyz - p;
             float d = length(delta);
             vec3 L = delta / max(d, .0001);
-            float fade = max(1. - d / lampRange[i], 0.);
-            float spot = lampCone[i].y > -.99 ? smoothstep(lampCone[i].y, lampCone[i].x, dot(-L, lampDir[i])) : 1.;
-            lighting += lampColor[i] * max(dot(n, L), 0.) * fade * fade * spot;
+            float fade = max(1. - d / lampPosRange[i].w, 0.);
+            float outerCos = lampDirOuter[i].w;
+            float innerCos = lampColInner[i].w;
+            float spot = outerCos > -.99 ? smoothstep(outerCos, innerCos, dot(-L, lampDirOuter[i].xyz)) : 1.;
+            lighting += lampColInner[i].xyz * max(dot(n, L), 0.) * fade * fade * spot;
         }
-        lit = baseLinear * (lighting + emission);
+        lit = baseLinear * (lighting + vEmission);
     } else {
         float NdotV = max(dot(n, V), 1e-4);
         vec3 F0 = mix(vec3(.04), baseLinear, effMetallic);
@@ -189,22 +285,23 @@ void main() {
         vec3 diffuseAmbient = (1. - Fenv) * (1. - effMetallic) * baseLinear * fill;
         vec3 direct = evalBrdf(baseLinear, n, V, sunDirection, effRoughness, effMetallic) * sunlight * sunVis;
         for (int i = 0; i < lightCount; ++i) {
-            vec3 delta = lampPosition[i] - p;
+            vec3 delta = lampPosRange[i].xyz - p;
             float d = length(delta);
             vec3 L = delta / max(d, .0001);
-            float fade = max(1. - d / lampRange[i], 0.);
-            float spot = lampCone[i].y > -.99 ? smoothstep(lampCone[i].y, lampCone[i].x, dot(-L, lampDir[i])) : 1.;
-            direct += evalBrdf(baseLinear, n, V, L, effRoughness, effMetallic) * lampColor[i] * fade * fade * spot;
+            float fade = max(1. - d / lampPosRange[i].w, 0.);
+            float outerCos = lampDirOuter[i].w;
+            float innerCos = lampColInner[i].w;
+            float spot = outerCos > -.99 ? smoothstep(outerCos, innerCos, dot(-L, lampDirOuter[i].xyz)) : 1.;
+            direct += evalBrdf(baseLinear, n, V, L, effRoughness, effMetallic) * lampColInner[i].xyz * fade * fade * spot;
         }
         vec3 R = reflect(-V, n);
         float mip = effRoughness * 6.;
         vec3 env = textureLod(skyEnv, R, mip).rgb;
-        if (localProbeBlend > .001)
-            env = mix(env, textureLod(localEnv, R, mip).rgb, localProbeBlend);
-        // Subdue environment reflection on very rough matte surfaces so soil stays matte.
+        if (vProbeBlend > .001)
+            env = mix(env, textureLod(localEnv, R, mip).rgb, vProbeBlend);
         float gloss = (1. - effRoughness) * (1. - effRoughness);
         vec3 envSpec = env * Fenv * envIntensity * mix(.12, 1., gloss);
-        lit = diffuseAmbient + direct + envSpec + baseLinear * emission;
+        lit = diffuseAmbient + direct + envSpec + baseLinear * vEmission;
 
         if (planarWater != 0) {
             vec2 screenUv = gl_FragCoord.xy * invViewport;

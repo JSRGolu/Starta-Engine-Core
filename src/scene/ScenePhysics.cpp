@@ -8,7 +8,7 @@ void Scene::simulate(double dt) {
     for (auto &p : objects) {
         auto &e = *p;
         // A script spawned mid-tick must receive onStart before its first contact.
-        if (!e.active() || (e.script && !e.script->started) || (!e.collider && !e.body))
+        if (!e.active() || e.hasPendingScript() || (!e.collider && !e.body))
             continue;
         auto b = e.shape();
         if (e.body && b.inverseMass > 0) {
@@ -67,12 +67,20 @@ void Scene::simulate(double dt) {
         bool trigger =
             (a && a->collider && a->collider->isTrigger) || (b->collider && b->collider->isTrigger);
         auto notify = [&](Entity *e, Entity *other) {
-            if (!e || !e->active() || !e->script || !e->script->started)
+            if (!e || !e->active())
                 return;
-            if (trigger)
-                e->script->onTriggerEnter(other);
-            else
-                e->script->onCollisionEnter(other);
+            auto sc = e->scripts.size();
+            for (size_t k = 0; k < sc; ++k) {
+                if (!e->active())
+                    break;
+                auto &s = *e->scripts[k];
+                if (!s.started)
+                    continue;
+                if (trigger)
+                    s.onTriggerEnter(other);
+                else
+                    s.onCollisionEnter(other);
+            }
         };
         notify(a, b);
         notify(b, a);

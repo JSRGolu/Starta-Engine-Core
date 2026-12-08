@@ -1,6 +1,8 @@
 #include "mesh/PrimitiveFactory.hpp"
 #include "render/DynamicScaler.hpp"
+#include "render/Frustum.hpp"
 #include "render/GraphicsSettings.hpp"
+#include "scene/Animator.hpp"
 #include "scene/SceneManager.hpp"
 #include <iostream>
 using namespace starta;
@@ -196,6 +198,95 @@ void rayTests() {
     for (int i = 0; i < 120; ++i)
         scaler.update(3.5, 10.f);
     check(scaler.currentScale() == 1.f, "DynamicScaler recovers to 100%");
+
+    // Milestone 1 (v0.3): 6-plane Frustum culling.
+    Camera fcam;
+    fcam.position = {};
+    fcam.yaw = fcam.pitch = 0; // Looks along -Z, right is +X.
+    Frustum fr = Frustum::fromCamera(fcam.forward(), fcam.right(), 16. / 9., Projection{});
+    check(fr.containsSphere({0, 0, -6}, .5), "Sphere ahead inside frustum");
+    check(!fr.containsSphere({0, 0, 6}, .5), "Sphere behind culled");
+    check(!fr.containsSphere({30, 0, -6}, .5), "Sphere far right culled");
+    check(!fr.containsSphere({0, 30, -6}, .5), "Sphere far top culled");
+    check(!fr.containsSphere({0, 0, -2500}, 1.), "Sphere past far plane culled");
+    check(fr.containsBox({-1, -1, -8}, {1, 1, -4}), "AABB ahead inside frustum");
+    check(!fr.containsBox({-1, -1, 4}, {1, 1, 8}), "AABB behind culled");
+
+    // O(1) Scene::find() + compaction across 2,000 entities.
+    Blank bulk;
+    std::vector<std::uint64_t> ids;
+    ids.reserve(2000);
+    for (int i = 0; i < 2000; ++i)
+        ids.push_back(bulk.spawn("E" + std::to_string(i), {double(i), 0, 0}).id);
+    for (size_t i = 0; i < ids.size(); i += 2)
+        bulk.find(ids[i])->destroy();
+    bulk.tick(0, {});
+    check(bulk.entities().size() == 1000, "Compacted 1000 surviving entities");
+    for (size_t i = 0; i < ids.size(); ++i)
+        check((bulk.find(ids[i]) != nullptr) == ((i % 2) == 1), "O(1) find after compaction");
+
+    // Parent-child hierarchy, dirty-flag caching, cycle rejection, and cascade destroy.
+    Blank hier;
+    auto &root = hier.spawn("Root", {10, 0, 0});
+    root.transform.rotation.y = -pi / 2; // +X local maps to -Z world (right() = (0, 0, -1)).
+    auto &arm = hier.spawn("Arm", {2, 0, 0});
+    arm.setParent(root.id);
+    auto &hand = hier.spawn("Hand", {3, 1, 0});
+    hand.setParent(arm.id);
+    auto &detached = hier.spawn("Survivor", {0, 0, 0});
+    detached.setParent(root.id);
+    detached.clearParent();
+
+    auto handW1 = hier.worldTransform(hand);
+    check(length(handW1.position - Vec3{10, 1, -5}) < 1e-9, "3-level hierarchy world position");
+    auto verBefore = hand.worldVersion();
+    auto handW2 = hier.worldTransform(hand);
+    check(hand.worldVersion() == verBefore && handW2.position == handW1.position,
+          "Static hierarchy does not recompute");
+    root.transform.position.y = 4;
+    auto handW3 = hier.worldTransform(hand);
+    check(hand.worldVersion() > verBefore && std::abs(handW3.position.y - 5.) < 1e-9,
+          "Parent movement propagates to descendants");
+
+    bool rejectedCycle = false;
+    try {
+        root.setParent(hand.id);
+    } catch (const std::invalid_argument &) {
+        rejectedCycle = true;
+    }
+    check(rejectedCycle, "Cyclic parenting rejected");
+
+    // Cascade destroy destroys children, while detached child survives.
+    auto armId = arm.id, handId = hand.id, survId = detached.id;
+    root.destroy();
+    check(!hier.find(armId) && !hier.find(handId) && hier.find(survId) != nullptr,
+          "Cascade destroy marks descendants inactive");
+    hier.tick(0, {});
+    check(hier.entities().size() == 1 && hier.find(survId) != nullptr,
+          "Cascade destroy compacts subtree");
+
+    // Multi-behavior entity + Animator keyframe & procedural sway/spin.
+    Blank animScene;
+    Counts multiCounts;
+    auto &bot = animScene.spawn("Bot", {0, 0, 0});
+    bot.attach<Probe>(multiCounts);
+    auto &anim = bot.attach<Animator>();
+    anim.spin({0, 2.0, 0}).bob({0, 1.0, 0}, pi);
+    check(bot.behaviorCount() == 2 && bot.getBehavior<Animator>() == &anim,
+          "Multiple behaviors attached and queryable");
+    for (int i = 0; i < 5; ++i)
+        animScene.tick(.1, {});
+    check(multiCounts.start == 1 && multiCounts.update == 5 &&
+              std::abs(bot.transform.rotation.y - 1.0) < 1e-9 &&
+              std::abs(bot.transform.position.y - 1.0) < 1e-9,
+          "Animator procedural spin and bob");
+    KeyframeTrack track;
+    track.ease = Ease::Linear;
+    track.mode = Playback::PingPong;
+    track.keys = {{0., {0, 0, 0}}, {1., {10, 0, 0}}};
+    check(std::abs(track.evaluate(.5).x - 5.) < 1e-9 &&
+              std::abs(track.evaluate(1.5).x - 5.) < 1e-9,
+          "KeyframeTrack linear ping-pong");
 }
 void streamedScene() {
     SceneManager manager;

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <tuple>
 namespace starta {
 namespace {
 constexpr auto skyVS = R"(#version 330 core
@@ -42,20 +44,94 @@ Vec3 wrapOrigin(Vec3 p) {
 double daylightFactor(Vec3 sun, float sunIntensity) {
     return .025 + .975 * smooth(-.10, .25, sun.y) * std::clamp(sunIntensity / .83f, 0.f, 1.f);
 }
+void writeVec4(float dst[4], Vec3 v, float w) {
+    dst[0] = float(v.x);
+    dst[1] = float(v.y);
+    dst[2] = float(v.z);
+    dst[3] = w;
+}
 } // namespace
+
+bool Renderer::BatchKey::operator<(const BatchKey &o) const {
+    return std::tie(mesh, albedoTex, roughTex, roughness, metallic, uvScale, pbr, triplanar,
+                    doubleSided, flipped, isWater) <
+           std::tie(o.mesh, o.albedoTex, o.roughTex, o.roughness, o.metallic, o.uvScale, o.pbr,
+                    o.triplanar, o.doubleSided, o.flipped, o.isWater);
+}
 
 Renderer::Renderer(GlFunctions &api)
     : gl(api), scene(api, shaders::vertex, shaders::fragment), sky(api, skyVS, skyFS),
       depthOnly(api, shaders::vertex, shaders::depthFragment), shadowMap(api), skyProbe(api),
       textures(api), planarTarget(api), sphere(api), box(api), skyTriangle(api) {
-    sphere.upload(ChunkMesher::sphere());
+    resolveLocs();
+    gl.GenBuffers(1, &frameUbo);
+    gl.BindBuffer(UniformBuffer, frameUbo);
+    gl.BufferData(UniformBuffer, sizeof(FrameBlock), nullptr, StreamDraw);
+    gl.BindBufferBase(UniformBuffer, 0, frameUbo);
+    gl.BindBuffer(UniformBuffer, 0);
+
+    gl.GenBuffers(1, &instanceVbo);
+    gl.BindBuffer(ArrayBuffer, instanceVbo);
+    instanceVboCapacity = 256 * sizeof(InstanceGpu);
+    gl.BufferData(ArrayBuffer, std::ptrdiff_t(instanceVboCapacity), nullptr, StreamDraw);
+    gl.BindBuffer(ArrayBuffer, 0);
+
+    sphere.uploadWelded(ChunkMesher::sphere());
     Mesh cube;
     ChunkMesher::box(cube, {{}, {1, 1, 1}}, {.86, .48, .2});
-    box.upload(cube);
+    box.uploadWelded(cube);
     skyTriangle.upload({{-1, -1, 0, 0, 0, 0, 0, 0, 0},
                         {3, -1, 0, 0, 0, 0, 0, 0, 0},
                         {-1, 3, 0, 0, 0, 0, 0, 0, 0}});
 }
+Renderer::~Renderer() {
+    if (frameUbo)
+        gl.DeleteBuffers(1, &frameUbo);
+    if (instanceVbo)
+        gl.DeleteBuffers(1, &instanceVbo);
+}
+
+void Renderer::resolveLocs() {
+    scene.bindUniformBlock("FrameBlock", 0);
+    depthOnly.bindUniformBlock("FrameBlock", 0);
+
+    // Bind static sampler units once at shader initialization.
+    scene.use();
+    scene.integer("sunDepth0", 0);
+    scene.integer("sunDepth1", 1);
+    scene.integer("albedoMap", 2);
+    scene.integer("roughnessMap", 3);
+    scene.integer("detailMap", 4);
+    scene.integer("skyEnv", 5);
+    scene.integer("localEnv", 6);
+    scene.integer("planarTex", 7);
+
+    sceneLocs = {
+        scene.uniformLocation("offset"),          scene.uniformLocation("col0"),
+        scene.uniformLocation("col1"),            scene.uniformLocation("col2"),
+        scene.uniformLocation("worldOriginMod"),  scene.uniformLocation("tint"),
+        scene.uniformLocation("emission"),        scene.uniformLocation("localProbeBlend"),
+        scene.uniformLocation("depthPass"),       scene.uniformLocation("instanced"),
+        scene.uniformLocation("roughness"),       scene.uniformLocation("metallic"),
+        scene.uniformLocation("uvScale"),         scene.uniformLocation("pbrEnabled"),
+        scene.uniformLocation("terrainMode"),     scene.uniformLocation("useTriplanar"),
+        scene.uniformLocation("hasAlbedoMap"),    scene.uniformLocation("hasRoughnessMap"),
+        scene.uniformLocation("hasUv"),           scene.uniformLocation("planarWater"),
+    };
+    depthLocs = {
+        depthOnly.uniformLocation("offset"),    depthOnly.uniformLocation("col0"),
+        depthOnly.uniformLocation("col1"),      depthOnly.uniformLocation("col2"),
+        depthOnly.uniformLocation("depthPass"), depthOnly.uniformLocation("instanced"),
+    };
+    skyLocs = {
+        sky.uniformLocation("forward"),      sky.uniformLocation("right"),
+        sky.uniformLocation("sunDirection"), sky.uniformLocation("sunlight"),
+        sky.uniformLocation("horizonColor"), sky.uniformLocation("zenithColor"),
+        sky.uniformLocation("aspect"),       sky.uniformLocation("focal"),
+        sky.uniformLocation("linearOutput"),
+    };
+}
+
 void Renderer::observe(WorldState &world) {
     terrainSeed = world.router.seeds().world;
     connections.push_back(world.loaded.observe([this](const OnChunkLoaded &e) {
@@ -76,26 +152,42 @@ void Renderer::observe(WorldState &world) {
         [this](const OnSeedsRegenerated &e) { terrainSeed = e.seeds.world; }));
 }
 void Renderer::upload(Coord c, const Mesh &mesh) {
-    tiles.try_emplace(c, gl).first->second.upload(mesh);
+    tiles.try_emplace(c, gl).first->second.uploadWelded(mesh);
 }
 void Renderer::release(Coord c) { tiles.erase(c); }
-void Renderer::draw(const GpuMesh &mesh) {
-    if (stats)
-        ++stats->drawCalls;
-    mesh.draw();
+GpuMesh &Renderer::ensureAsset(const MeshAsset &asset) {
+    auto [it, fresh] = assets.try_emplace(asset, gl);
+    if (fresh)
+        it->second.uploadWelded(*asset);
+    return it->second;
+}
+void Renderer::uploadInstances(std::span<const InstanceGpu> data) {
+    if (data.empty())
+        return;
+    std::size_t bytes = data.size() * sizeof(InstanceGpu);
+    gl.BindBuffer(ArrayBuffer, instanceVbo);
+    // Buffer orphaning prevents CPU-GPU synchronization stalls on back-to-back passes.
+    if (bytes > instanceVboCapacity) {
+        instanceVboCapacity = std::max(bytes, instanceVboCapacity * 2);
+        gl.BufferData(ArrayBuffer, std::ptrdiff_t(instanceVboCapacity), nullptr, StreamDraw);
+    } else {
+        gl.BufferData(ArrayBuffer, std::ptrdiff_t(instanceVboCapacity), nullptr, StreamDraw);
+    }
+    gl.BufferSubData(ArrayBuffer, 0, std::ptrdiff_t(bytes), data.data());
 }
 std::size_t Renderer::auxTargetBytes() const {
-    std::size_t total = shadowMap.bytes() + skyProbe.bytes() + planarTarget.bytes();
+    std::size_t total =
+        shadowMap.bytes() + skyProbe.bytes() + planarTarget.bytes() + instanceVboCapacity;
     for (auto &[_, probe] : localProbes)
         total += probe->bytes();
     return total;
 }
 
-void Renderer::uploadLights(const Camera &cam, Vec3 forward, const Scene *entities) {
-    // Influence-ranked top-8 local lights: prioritizes strong lights illuminating visible geometry
-    // in front of the camera instead of naive distance-only selection (Milestone D).
+void Renderer::populateLights(FrameBlock &blk, const Camera &cam, Vec3 forward,
+                              const Scene *entities) {
     struct Candidate {
         const Entity *entity = nullptr;
+        Vec3 worldPos{};
         double score = -1;
     };
     std::array<Candidate, 8> best{};
@@ -106,12 +198,13 @@ void Renderer::uploadLights(const Camera &cam, Vec3 forward, const Scene *entiti
                 e->pointLight->intensity <= 0)
                 continue;
             const auto &lamp = *e->pointLight;
-            Vec3 delta = e->transform.position - cam.position;
+            Vec3 worldPos = e->parentId()
+                                ? entities->worldTransform(*e, entities->interpolateTransforms).position
+                                : e->transform.position;
+            Vec3 delta = worldPos - cam.position;
             double along = dot(delta, forward);
-            // Reject lights whose influence sphere lies entirely behind the camera.
             if (along < -double(lamp.range))
                 continue;
-            // Distance to the closest point on the camera's forward look ray inside view range.
             double clampedAlong = std::clamp(along, 0., std::max(12., double(lamp.range) * 2.5));
             Vec3 closest = forward * clampedAlong;
             double distToView = length(delta - closest);
@@ -119,10 +212,9 @@ void Renderer::uploadLights(const Camera &cam, Vec3 forward, const Scene *entiti
             double effDist = std::min(distToView, distCam);
             double reach = std::max(0., 1. - effDist / (double(lamp.range) * 2.2));
             double peakColor = std::max({lamp.color.x, lamp.color.y, lamp.color.z});
-            double inFrontBoost = along >= 0 ? 1.5 : 0.65;
-            double score =
-                double(lamp.intensity) * peakColor * (reach * reach + .02) * inFrontBoost /
-                (1. + .04 * distCam);
+            double inFrontBoost = along >= 0 ? 1.5 : .65;
+            double score = double(lamp.intensity) * peakColor * (reach * reach + .02) *
+                           inFrontBoost / (1. + .04 * distCam);
             size_t pos = 0;
             while (pos < count && best[pos].score >= score)
                 ++pos;
@@ -131,20 +223,138 @@ void Renderer::uploadLights(const Camera &cam, Vec3 forward, const Scene *entiti
             count = std::min(count + 1, best.size());
             for (size_t k = count - 1; k > pos; --k)
                 best[k] = best[k - 1];
-            best[pos] = {e.get(), score};
+            best[pos] = {e.get(), worldPos, score};
         }
     }
     for (size_t i = 0; i < count; ++i) {
-        auto suffix = "[" + std::to_string(i) + "]";
-        auto &lamp = *best[i].entity->pointLight;
-        scene.uniform(("lampPosition" + suffix).c_str(),
-                      best[i].entity->transform.position - cam.position);
-        scene.uniform(("lampColor" + suffix).c_str(), lamp.color * lamp.intensity);
-        scene.uniform(("lampRange" + suffix).c_str(), lamp.range);
-        scene.uniform(("lampDir" + suffix).c_str(), unit(lamp.direction, {0, -1, 0}));
-        scene.uniform(("lampCone" + suffix).c_str(), lamp.innerConeCos, lamp.outerConeCos);
+        const auto &lamp = *best[i].entity->pointLight;
+        writeVec4(blk.lampPosRange[i], best[i].worldPos - cam.position, lamp.range);
+        writeVec4(blk.lampColInner[i], lamp.color * lamp.intensity, lamp.innerConeCos);
+        writeVec4(blk.lampDirOuter[i], unit(lamp.direction, {0, -1, 0}), lamp.outerConeCos);
     }
-    scene.integer("lightCount", GLint(count));
+    blk.lightMeta[0] = float(count);
+    blk.lightMeta[1] = blk.lightMeta[2] = blk.lightMeta[3] = 0.f;
+}
+
+void Renderer::extractFrame(const Camera &cam, const Scene *entities, bool allowPbr) {
+    frameItems.clear();
+    if (!entities) {
+        instancedCaches.clear();
+        return;
+    }
+    // Prune stale InstancedMeshComponent caches whose entities were destroyed.
+    for (auto it = instancedCaches.begin(); it != instancedCaches.end();) {
+        auto *e = entities->find(it->first);
+        if (!e || !e->instancedMesh)
+            it = instancedCaches.erase(it);
+        else
+            ++it;
+    }
+
+    const bool interp = entities->interpolateTransforms;
+    frameItems.reserve(entities->entities().size());
+    for (auto &e : entities->entities()) {
+        if (!e->active())
+            continue;
+        if (e->mesh && e->mesh->visible && e->mesh->asset) {
+            const auto &m = *e->mesh;
+            WorldTransform wt = entities->worldTransform(*e, interp);
+            Vec3 rel = wt.position - cam.position;
+            double distSq = dot(rel, rel);
+            double dist = std::sqrt(distSq);
+            const auto &meshAsset = m.lods.empty() ? m.asset : m.selectLod(dist);
+            GpuMesh &gpu = ensureAsset(meshAsset);
+            const MaterialAsset *mat = m.material.get();
+            bool usePbr = allowPbr || mat != nullptr;
+            bool isWater = mat && mat->planarReflection;
+            bool doubleSided = m.doubleSided || (mat && mat->doubleSided);
+            bool flipped = wt.determinant() < 0.;
+            GLuint albedoId = 0, roughId = 0;
+            if (mat) {
+                albedoId = mat->customAlbedo
+                               ? textures.get(mat->customAlbedo)
+                               : (mat->texture != ProceduralTexture::None
+                                      ? textures.get(mat->texture, terrainSeed)
+                                      : 0);
+                roughId = mat->customRoughness ? textures.get(mat->customRoughness) : 0;
+            }
+            BatchKey key;
+            key.mesh = &gpu;
+            key.albedoTex = albedoId;
+            key.roughTex = roughId;
+            key.roughness = mat ? mat->roughness : .85f;
+            key.metallic = mat ? mat->metallic : 0.f;
+            key.uvScale = mat ? mat->uvScale : 1.f;
+            key.pbr = usePbr;
+            key.triplanar = mat ? mat->triplanar : false;
+            key.doubleSided = doubleSided;
+            key.flipped = flipped;
+            key.isWater = isWater;
+
+            Vec3 tint = mat ? Vec3{m.tint.x * mat->baseColor.x, m.tint.y * mat->baseColor.y,
+                                   m.tint.z * mat->baseColor.z}
+                            : m.tint;
+            float emission = m.emission + (mat ? mat->emission : 0.f);
+            double boundRadius = double(gpu.boundingRadius()) * wt.maxAxisScale();
+            frameItems.push_back({key, wt, tint, emission, boundRadius, distSq, m.maxDrawDistance,
+                                  m.shadowMaxDistance, m.castsShadow});
+        }
+        if (e->instancedMesh && e->instancedMesh->visible && e->instancedMesh->asset &&
+            !e->instancedMesh->instances.empty()) {
+            auto &im = *e->instancedMesh;
+            GpuMesh &gpu = ensureAsset(im.asset);
+            WorldTransform parentWt = entities->worldTransform(*e, interp);
+            auto &cache = instancedCaches[e->id];
+            bool parentMoved = !cache.initialized ||
+                               cache.lastEntityWorld.position != parentWt.position ||
+                               cache.lastEntityWorld.col0 != parentWt.col0 ||
+                               cache.lastEntityWorld.col1 != parentWt.col1 ||
+                               cache.lastEntityWorld.col2 != parentWt.col2;
+            if (im.dirty || parentMoved) {
+                im.dirty = false;
+                cache.lastEntityWorld = parentWt;
+                cache.initialized = true;
+                cache.items.clear();
+                cache.items.reserve(im.instances.size());
+                const MaterialAsset *mat = im.material.get();
+                Vec3 matBase = mat ? mat->baseColor : Vec3{1, 1, 1};
+                float matEm = mat ? mat->emission : 0.f;
+                const double localR = double(gpu.boundingRadius());
+                for (const auto &inst : im.instances) {
+                    TransformComponent tc;
+                    tc.position = inst.position;
+                    tc.rotation = inst.rotation;
+                    tc.scale = inst.scale;
+                    WorldTransform wt = WorldTransform::compose(parentWt, tc.toWorld());
+                    Vec3 t{inst.tint.x * matBase.x, inst.tint.y * matBase.y,
+                           inst.tint.z * matBase.z};
+                    cache.items.push_back({wt, t, inst.emission + matEm,
+                                           localR * wt.maxAxisScale(), wt.determinant() < 0.});
+                }
+                // Build 64-instance bounding clusters for fast hierarchical frustum culling.
+                cache.clusters.clear();
+                constexpr std::size_t clusterSize = 64;
+                for (std::size_t start = 0; start < cache.items.size(); start += clusterSize) {
+                    std::size_t end = std::min(start + clusterSize, cache.items.size());
+                    Vec3 lo = cache.items[start].world.position, hi = lo;
+                    double maxR = 0;
+                    for (std::size_t i = start; i < end; ++i) {
+                        const auto &p = cache.items[i].world.position;
+                        lo.x = std::min(lo.x, p.x);
+                        lo.y = std::min(lo.y, p.y);
+                        lo.z = std::min(lo.z, p.z);
+                        hi.x = std::max(hi.x, p.x);
+                        hi.y = std::max(hi.y, p.y);
+                        hi.z = std::max(hi.z, p.z);
+                        maxR = std::max(maxR, cache.items[i].boundRadius);
+                    }
+                    Vec3 center = (lo + hi) * .5;
+                    double radius = length(hi - center) + maxR;
+                    cache.clusters.push_back({center, radius, start, end - start});
+                }
+            }
+        }
+    }
 }
 
 void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsigned width,
@@ -163,7 +373,6 @@ void Renderer::updateLocalProbes(const Scene *entities, std::span<const RigidBod
         localProbes.clear();
         return;
     }
-    // Prune probes whose entities were destroyed or lost their probe component.
     for (auto it = localProbes.begin(); it != localProbes.end();) {
         auto *e = entities->find(it->first);
         if (!e || !e->reflectionProbe)
@@ -171,7 +380,6 @@ void Renderer::updateLocalProbes(const Scene *entities, std::span<const RigidBod
         else
             ++it;
     }
-    // Capture any dirty local reflection probe (on demand, never every frame unless marked dirty).
     GLint prevDraw = 0;
     glGetIntegerv(DrawFramebufferBinding, &prevDraw);
     Projection cubeProj = Projection::perspective(1.0, .08, 250.);
@@ -186,14 +394,14 @@ void Renderer::updateLocalProbes(const Scene *entities, std::span<const RigidBod
             continue;
         rp.dirty = false;
         Camera probeCam;
-        probeCam.position = e->transform.position;
+        probeCam.position = entities->worldTransform(*e, false).position;
         for (int f = 0; f < 6; ++f) {
             Vec3 fwd, rgt;
             it->second->beginFace(f, fwd, rgt);
             renderPass(probeCam, fwd, rgt, bodies,
                        {unsigned(SkyProbe::resolution), unsigned(SkyProbe::resolution)}, 1.0,
                        cubeProj, radius, false, entities, true, true, true, {0, 0, 0, 1}, false,
-                       false);
+                       false, false);
         }
         it->second->finishMipmaps();
     }
@@ -218,10 +426,9 @@ void Renderer::updatePlanarReflection(const Camera &cam, std::span<const RigidBo
     refCam.position.y = 2. * waterY - cam.position.y;
     refCam.pitch = -cam.pitch;
     planarTarget.bind();
-    // Keep geometry above the water plane (y >= waterY - 0.02) in camera-relative space.
     Vec4Clip clip{0.f, 1.f, 0.f, float(refCam.position.y - waterY + .02)};
     renderPass(refCam, refCam.forward(), refCam.right(), bodies, refSize, aspect, lens, radius,
-               false, entities, true, true, true, clip, true, false);
+               false, entities, true, true, true, clip, true, false, false);
     gl.BindFramebuffer(DrawFramebuffer, GLuint(prevDraw));
     hasPlanarImage = true;
 }
@@ -233,27 +440,24 @@ void Renderer::renderView(const Camera &cam, std::span<const RigidBody> bodies, 
     std::erase_if(assets, [](const auto &entry) { return entry.first.use_count() == 1; });
     textures.prune();
 
-    // Update sky environment cubemap when sky/sun parameters change (Milestone D).
     const auto sun = unit(lighting.sunDirection);
     const auto sunlight = lighting.sunColor * std::max(0.f, lighting.sunIntensity);
     const double daylight = daylightFactor(sun, lighting.sunIntensity);
     skyProbe.updateSky(sky, skyTriangle, sun, sunlight, lighting.horizonColor * daylight,
                        lighting.zenithColor * daylight);
 
-    // Capture any dirty local reflection probes (Milestone E).
+    // Single-pass extraction: compute cached world transforms, LODs and bounds ONCE per frame.
+    extractFrame(cam, entities, linearOutput);
+
     updateLocalProbes(entities, bodies, radius);
 
-    // Check whether any visible planar-reflective water surface exists in this scene (Milestone E).
     bool needsPlanar = false;
     double waterY = 0;
-    if (entities) {
-        for (auto &e : entities->entities()) {
-            if (e->active() && e->mesh && e->mesh->visible && e->mesh->material &&
-                e->mesh->material->planarReflection) {
-                needsPlanar = true;
-                waterY = e->transform.position.y;
-                break;
-            }
+    for (const auto &item : frameItems) {
+        if (item.key.isWater) {
+            needsPlanar = true;
+            waterY = item.world.position.y;
+            break;
         }
     }
     if (needsPlanar) {
@@ -264,14 +468,15 @@ void Renderer::renderView(const Camera &cam, std::span<const RigidBody> bodies, 
     }
 
     renderPass(cam, cam.forward(), cam.right(), bodies, viewport, aspect, lens, radius, wire,
-               entities, linearOutput, linearOutput, false, {0, 0, 0, 1}, false, true);
+               entities, linearOutput, linearOutput, false, {0, 0, 0, 1}, false, true,
+               depthPrePass && !wire);
 }
 
 void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
                           std::span<const RigidBody> bodies, PixelSize viewport, double aspect,
                           const Projection &lens, int radius, bool wire, const Scene *entities,
                           bool outputLinear, bool allowPbr, bool skipPlanar, Vec4Clip clipPlane,
-                          bool useClipPlane, bool useShadows) {
+                          bool useClipPlane, bool useShadows, bool allowPrePass) {
     const auto &lighting = entities ? entities->lighting : defaultLighting;
     const auto sun = unit(lighting.sunDirection);
     const auto sunlight = lighting.sunColor * std::max(0.f, lighting.sunIntensity);
@@ -298,89 +503,94 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
     LightBasis basis0 = makeBasis(nearRange);
     LightBasis basis1 = makeBasis(farRange);
 
-    auto uploadBasis0 = [&](ShaderProgram &p, const LightBasis &b) {
-        p.uniform("lightX0", b.x);
-        p.uniform("lightY0", b.y);
-        p.uniform("lightZ0", b.z);
-        p.uniform("snap0", b.snap);
-    };
-    auto uploadBasis1 = [&](ShaderProgram &p, const LightBasis &b) {
-        p.uniform("lightX1", b.x);
-        p.uniform("lightY1", b.y);
-        p.uniform("lightZ1", b.z);
-        p.uniform("snap1", b.snap);
-    };
+    // Populate the std140 FrameBlock UBO once for this pass.
+    FrameBlock blk{};
+    writeVec4(blk.forwardAspect, forward, float(aspect));
+    writeVec4(blk.rightFocal, right, float(lens.focal));
+    blk.projParams[0] = lens.depthScale;
+    blk.projParams[1] = lens.depthBias;
+    blk.projParams[2] = 1.f / float(std::max(1u, viewport.x));
+    blk.projParams[3] = 1.f / float(std::max(1u, viewport.y));
+    writeVec4(blk.sunDirTime, sun, float(elapsedTime));
+    writeVec4(blk.sunlightHorizon, sunlight,
+              float(radius * Side) * std::max(.01f, lighting.fogDistanceScale));
+    writeVec4(blk.ambientEnv, lighting.ambient * daylight,
+              std::max(0.f, lighting.environmentReflections));
+    writeVec4(blk.groundFillFlags, lighting.groundFill * daylight, outputLinear ? 1.f : 0.f);
+    writeVec4(blk.fogShadowFlags, lighting.horizonColor * daylight,
+              float((shadows ? 1 : 0) | (cascadeCount << 1)));
+    blk.clipPlane[0] = clipPlane.x;
+    blk.clipPlane[1] = clipPlane.y;
+    blk.clipPlane[2] = clipPlane.z;
+    blk.clipPlane[3] = clipPlane.w;
+    writeVec4(blk.lightX0SnapX, basis0.x, float(basis0.snap.x));
+    writeVec4(blk.lightY0SnapY, basis0.y, float(basis0.snap.y));
+    writeVec4(blk.lightZ0SnapZ, basis0.z, float(basis0.snap.z));
+    writeVec4(blk.lightX1SnapX, basis1.x, float(basis1.snap.x));
+    writeVec4(blk.lightY1SnapY, basis1.y, float(basis1.snap.y));
+    writeVec4(blk.lightZ1SnapZ, basis1.z, float(basis1.snap.z));
+    populateLights(blk, cam, forward, entities);
 
+    gl.BindBufferBase(UniformBuffer, 0, frameUbo);
+
+    // 1. Shadow pass (1 or 2 stabilized cascades, instanced & back-face culled).
     glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
     if (shadows) {
         if (stats && !skipPlanar)
             stats->begin(GpuPass::Shadow);
         GLint target = 0;
         glGetIntegerv(DrawFramebufferBinding, &target);
         depthOnly.use();
-        depthOnly.integer("depthPass", 1);
-        depthOnly.uniform("clipPlane", 0.f, 0.f, 0.f, 1.f);
+        gl.Uniform1i(depthLocs.depthPass, 1);
+
+        FrameBlock shadowBlk = blk;
+        shadowBlk.clipPlane[0] = shadowBlk.clipPlane[1] = shadowBlk.clipPlane[2] = 0.f;
+        shadowBlk.clipPlane[3] = 1.f;
         for (int c = 0; c < cascadeCount; ++c) {
             const auto &b = c == 0 ? basis0 : basis1;
+            writeVec4(shadowBlk.lightX0SnapX, b.x, float(b.snap.x));
+            writeVec4(shadowBlk.lightY0SnapY, b.y, float(b.snap.y));
+            writeVec4(shadowBlk.lightZ0SnapZ, b.z, float(b.snap.z));
+            gl.BindBuffer(UniformBuffer, frameUbo);
+            gl.BufferSubData(UniformBuffer, 0, sizeof(FrameBlock), &shadowBlk);
             shadowMap.begin(c);
-            uploadBasis0(depthOnly, b);
-            drawGeometry(depthOnly, cam, bodies, entities, true, &b, true, false, nullptr, {}, 0,
-                         0);
+            drawGeometry(cam, bodies, entities, 1, &b, nullptr, true, false, !skipPlanar, nullptr,
+                         {}, 0, 0);
         }
         gl.BindFramebuffer(DrawFramebuffer, GLuint(target));
     }
+
+    // Upload main pass FrameBlock UBO once.
+    gl.BindBuffer(UniformBuffer, frameUbo);
+    gl.BufferSubData(UniformBuffer, 0, sizeof(FrameBlock), &blk);
 
     if (stats && !skipPlanar)
         stats->begin(GpuPass::Scene);
     glViewport(0, 0, GLsizei(viewport.x), GLsizei(viewport.y));
     glClear(GL_DEPTH_BUFFER_BIT);
-    glDisable(GL_DEPTH_TEST);
 
-    auto setupView = [&](ShaderProgram &p) {
-        p.use();
-        p.uniform("forward", forward);
-        p.uniform("right", right);
-        p.uniform("aspect", float(aspect));
-        p.uniform("focal", float(lens.focal));
-        p.uniform("depthScale", lens.depthScale);
-        p.uniform("depthBias", lens.depthBias);
-        p.uniform("sunDirection", sun);
-        p.uniform("sunlight", sunlight);
-        p.integer("linearOutput", outputLinear ? 1 : 0);
-    };
+    Frustum frustum = Frustum::fromCamera(forward, right, aspect, lens);
 
-    setupView(sky);
-    sky.uniform("horizonColor", lighting.horizonColor * daylight);
-    sky.uniform("zenithColor", lighting.zenithColor * daylight);
-    skyTriangle.draw();
-
-    glEnable(GL_DEPTH_TEST);
     if (useClipPlane)
         glEnable(ClipDistance0);
-    setupView(scene);
-    uploadBasis0(scene, basis0);
-    uploadBasis1(scene, basis1);
-    scene.uniform("clipPlane", clipPlane.x, clipPlane.y, clipPlane.z, clipPlane.w);
-    scene.integer("depthPass", 0);
-    scene.integer("shadowEnabled", shadows ? 1 : 0);
-    scene.integer("cascadeCount", cascadeCount);
-    scene.integer("sunDepth0", 0);
-    scene.integer("sunDepth1", 1);
-    scene.integer("albedoMap", 2);
-    scene.integer("roughnessMap", 3);
-    scene.integer("detailMap", 4);
-    scene.integer("skyEnv", 5);
-    scene.integer("localEnv", 6);
-    scene.integer("planarTex", 7);
-    scene.uniform("invViewport", 1.f / float(std::max(1u, viewport.x)),
-                  1.f / float(std::max(1u, viewport.y)));
-    scene.uniform("timeSec", float(elapsedTime));
-    scene.uniform("ambient", lighting.ambient * daylight);
-    scene.uniform("groundFill", lighting.groundFill * daylight);
-    scene.uniform("fogColor", lighting.horizonColor * daylight);
-    scene.uniform("horizon", float(radius * Side) * std::max(.01f, lighting.fogDistanceScale));
-    scene.uniform("envIntensity", std::max(0.f, lighting.environmentReflections));
 
+    // 2. Optional Depth Pre-Pass for dense overdraw scenes.
+    if (allowPrePass) {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        depthOnly.use();
+        gl.Uniform1i(depthLocs.depthPass, 2);
+        drawGeometry(cam, bodies, entities, 2, nullptr, &frustum, skipPlanar, false, false, nullptr,
+                     {}, 0, 0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+    }
+
+    // 3. Main opaque PBR pass (front-to-back, auto-instanced, frustum + back-face culled).
+    scene.use();
+    gl.Uniform1i(sceneLocs.depthPass, 0);
     shadowMap.sample(0, Texture0);
     shadowMap.sample(cascadeCount > 1 ? 1 : 0, Texture0 + 1);
     for (GLenum u = 2; u <= 4; ++u) {
@@ -389,7 +599,6 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
     }
     skyProbe.bind(Texture0 + 5);
 
-    // Find the nearest active local reflection probe to the camera, if any (Milestone E).
     const SkyProbe *activeLocal = nullptr;
     Vec3 probePos{};
     float probeRadius = 0, probeIntensity = 0;
@@ -399,11 +608,12 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
             auto *e = entities->find(id);
             if (!e || !e->reflectionProbe)
                 continue;
-            double d = length(e->transform.position - cam.position);
+            Vec3 p = entities->worldTransform(*e, false).position;
+            double d = length(p - cam.position);
             if (d < bestDist) {
                 bestDist = d;
                 activeLocal = probe.get();
-                probePos = e->transform.position;
+                probePos = p;
                 probeRadius = e->reflectionProbe->radius;
                 probeIntensity = e->reflectionProbe->intensity;
             }
@@ -419,28 +629,62 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
                   (!skipPlanar && hasPlanarImage) ? planarTarget.colorTexture()
                                                   : textures.whiteTexture());
 
-    uploadLights(cam, forward, entities);
     if (wire)
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-    drawGeometry(scene, cam, bodies, entities, false, nullptr, skipPlanar, allowPbr, activeLocal,
-                 probePos, probeRadius, probeIntensity);
+    drawGeometry(cam, bodies, entities, 0, nullptr, &frustum, skipPlanar, allowPbr, !skipPlanar,
+                 activeLocal, probePos, probeRadius, probeIntensity);
     if (wire)
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     if (useClipPlane)
         glDisable(ClipDistance0);
+
+    // 4. Draw sky LAST at z = 1.0 with GL_LEQUAL so opaque pixels skip sky shading via Early-Z.
+    glDisable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    sky.use();
+    gl.Uniform3f(skyLocs.forward, float(forward.x), float(forward.y), float(forward.z));
+    gl.Uniform3f(skyLocs.right, float(right.x), float(right.y), float(right.z));
+    gl.Uniform1f(skyLocs.aspect, float(aspect));
+    gl.Uniform1f(skyLocs.focal, float(lens.focal));
+    gl.Uniform3f(skyLocs.sunDirection, float(sun.x), float(sun.y), float(sun.z));
+    gl.Uniform3f(skyLocs.sunlight, float(sunlight.x), float(sunlight.y), float(sunlight.z));
+    gl.Uniform3f(skyLocs.horizonColor, float(lighting.horizonColor.x * daylight),
+                 float(lighting.horizonColor.y * daylight),
+                 float(lighting.horizonColor.z * daylight));
+    gl.Uniform3f(skyLocs.zenithColor, float(lighting.zenithColor.x * daylight),
+                 float(lighting.zenithColor.y * daylight),
+                 float(lighting.zenithColor.z * daylight));
+    gl.Uniform1i(skyLocs.linearOutput, outputLinear ? 1 : 0);
+    skyTriangle.draw();
+
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
     gl.ActiveTexture(Texture0);
     glBindTexture(GL_TEXTURE_2D, 0);
     if (stats && !skipPlanar)
         stats->end();
 }
 
-void Renderer::drawGeometry(ShaderProgram &pass, const Camera &cam, std::span<const RigidBody> bodies,
-                            const Scene *entities, bool depthPass, const LightBasis *cullBasis,
-                            bool skipPlanar, bool forcePbr, const SkyProbe *activeLocalProbe,
-                            Vec3 localProbePos, float localProbeRadius, float localProbeIntensity) {
+void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies,
+                            const Scene *entities, int depthMode, const LightBasis *cullBasis,
+                            const Frustum *frustum, bool skipPlanar, bool forcePbr,
+                            bool recordStats, const SkyProbe *activeLocalProbe, Vec3 localProbePos,
+                            float localProbeRadius, float localProbeIntensity) {
+    const bool depthPass = depthMode != 0;
+    const GLint locOffset = depthPass ? depthLocs.offset : sceneLocs.offset;
+    const GLint locCol0 = depthPass ? depthLocs.col0 : sceneLocs.col0;
+    const GLint locCol1 = depthPass ? depthLocs.col1 : sceneLocs.col1;
+    const GLint locCol2 = depthPass ? depthLocs.col2 : sceneLocs.col2;
+    const GLint locInst = depthPass ? depthLocs.instanced : sceneLocs.instanced;
+
     auto visibleInShadow = [&](Vec3 relPos, double boundRadius) {
         if (!cullBasis)
             return true;
+        // Skip tiny distant casters covering less than ~1.5 shadow texels in wide cascades.
+        if (cullBasis->range > 24. && boundRadius < cullBasis->range * (1.5 / double(shadowMap.resolution())))
+            return false;
         double pad = boundRadius / cullBasis->range;
         double lx = dot(relPos, cullBasis->x) + cullBasis->snap.x;
         double ly = dot(relPos, cullBasis->y) + cullBasis->snap.y;
@@ -448,153 +692,383 @@ void Renderer::drawGeometry(ShaderProgram &pass, const Camera &cam, std::span<co
         return std::abs(lx) <= 1. + pad && std::abs(ly) <= 1. + pad && std::abs(lz) <= 1. + pad;
     };
 
-    pass.uniform("axisX", {1, 0, 0});
-    pass.uniform("axisY", {0, 1, 0});
-    pass.uniform("axisZ", {0, 0, 1});
-    pass.uniform("tint", {1, 1, 1});
-    pass.uniform("emission", 0.f);
-    pass.uniform("scale", Vec3{1, 1, 1});
-
-    // 1. Streamed procedural terrain chunks (world-space triplanar mapping in Milestone C).
-    if (!depthPass) {
-        pass.integer("terrainMode", forcePbr ? 1 : 0);
-        pass.integer("pbrEnabled", forcePbr ? 1 : 0);
-        pass.integer("useTriplanar", 1);
-        pass.integer("hasAlbedoMap", 0);
-        pass.integer("hasRoughnessMap", 0);
-        pass.integer("hasUv", 0);
-        pass.integer("planarWater", 0);
-        pass.uniform("roughness", .88f);
-        pass.uniform("metallic", 0.f);
-        pass.uniform("uvScale", .22f);
-        pass.uniform("localProbeBlend", 0.f);
-        if (forcePbr) {
-            gl.ActiveTexture(Texture0 + 2);
-            glBindTexture(GL_TEXTURE_2D, textures.get(ProceduralTexture::Grass, terrainSeed));
-            gl.ActiveTexture(Texture0 + 3);
-            glBindTexture(GL_TEXTURE_2D, textures.get(ProceduralTexture::CliffRock, terrainSeed));
-            gl.ActiveTexture(Texture0 + 4);
-            glBindTexture(GL_TEXTURE_2D, textures.get(ProceduralTexture::DirtRoad, terrainSeed));
+    // Lightweight cull/winding state cache to avoid redundant GL state calls.
+    bool cullOn = true, frontCw = false;
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+    auto setCullState = [&](bool doubleSided, bool flipped) {
+        bool wantCull = !doubleSided;
+        if (wantCull != cullOn) {
+            if (wantCull)
+                glEnable(GL_CULL_FACE);
+            else
+                glDisable(GL_CULL_FACE);
+            cullOn = wantCull;
         }
-    }
-    const double chunkRadius = double(Side) * 1.3;
-    for (auto &[coord, mesh] : tiles) {
-        Vec3 worldOrigin = origin(coord);
-        Vec3 rel = worldOrigin - cam.position;
-        if (!visibleInShadow(rel + Vec3{Side * .5, 16, Side * .5}, chunkRadius))
-            continue;
-        pass.uniform("offset", rel);
-        if (!depthPass)
-            pass.uniform("worldOriginMod", wrapOrigin(worldOrigin));
-        draw(mesh);
+        if (wantCull && flipped != frontCw) {
+            glFrontFace(flipped ? GL_CW : GL_CCW);
+            frontCw = flipped;
+        }
+    };
+
+    auto recordDraw = [&](const GpuMesh &m, unsigned instances) {
+        if (!stats || !recordStats)
+            return;
+        ++stats->drawCalls;
+        if (depthMode == 1)
+            ++stats->shadowDrawCalls;
+        else {
+            stats->renderedInstances += instances;
+            stats->renderedTriangles += m.triangleCount() * instances;
+        }
+    };
+
+    // 1. Streamed procedural terrain chunks (frustum-culled and sorted front-to-back).
+    if (!tiles.empty()) {
+        gl.Uniform1i(locInst, 0);
+        gl.Uniform3f(locCol0, 1.f, 0.f, 0.f);
+        gl.Uniform3f(locCol1, 0.f, 1.f, 0.f);
+        gl.Uniform3f(locCol2, 0.f, 0.f, 1.f);
+        if (!depthPass) {
+            gl.Uniform3f(sceneLocs.tint, 1.f, 1.f, 1.f);
+            gl.Uniform1f(sceneLocs.emission, 0.f);
+            gl.Uniform1f(sceneLocs.localProbeBlend, 0.f);
+            gl.Uniform1i(sceneLocs.terrainMode, forcePbr ? 1 : 0);
+            gl.Uniform1i(sceneLocs.pbrEnabled, forcePbr ? 1 : 0);
+            gl.Uniform1i(sceneLocs.useTriplanar, 1);
+            gl.Uniform1i(sceneLocs.hasAlbedoMap, 0);
+            gl.Uniform1i(sceneLocs.hasRoughnessMap, 0);
+            gl.Uniform1i(sceneLocs.hasUv, 0);
+            gl.Uniform1i(sceneLocs.planarWater, 0);
+            gl.Uniform1f(sceneLocs.roughness, .88f);
+            gl.Uniform1f(sceneLocs.metallic, 0.f);
+            gl.Uniform1f(sceneLocs.uvScale, .22f);
+            if (forcePbr) {
+                gl.ActiveTexture(Texture0 + 2);
+                glBindTexture(GL_TEXTURE_2D, textures.get(ProceduralTexture::Grass, terrainSeed));
+                gl.ActiveTexture(Texture0 + 3);
+                glBindTexture(GL_TEXTURE_2D,
+                              textures.get(ProceduralTexture::CliffRock, terrainSeed));
+                gl.ActiveTexture(Texture0 + 4);
+                glBindTexture(GL_TEXTURE_2D,
+                              textures.get(ProceduralTexture::DirtRoad, terrainSeed));
+            }
+        }
+        visibleChunks.clear();
+        const double chunkRadius = double(Side) * 1.3;
+        const double chunkMinY = double(Bottom) - 2., chunkMaxY = double(Bottom + Levels * Step) + 12.;
+        for (auto &[coord, mesh] : tiles) {
+            Vec3 worldOrigin = origin(coord);
+            Vec3 rel = worldOrigin - cam.position;
+            if (cullBasis) {
+                if (!visibleInShadow(rel + Vec3{Side * .5, 16, Side * .5}, chunkRadius))
+                    continue;
+            } else if (frustum) {
+                Vec3 relMin{rel.x, chunkMinY - cam.position.y, rel.z};
+                Vec3 relMax{rel.x + Side, chunkMaxY - cam.position.y, rel.z + Side};
+                if (!frustum->containsBox(relMin, relMax)) {
+                    if (stats && recordStats && !depthPass)
+                        ++stats->culledChunks;
+                    continue;
+                }
+            }
+            Vec3 centerRel = rel + Vec3{Side * .5, 0, Side * .5};
+            visibleChunks.push_back({dot(centerRel, centerRel), {coord, &mesh}});
+        }
+        if (!depthPass && visibleChunks.size() > 1) {
+            std::sort(visibleChunks.begin(), visibleChunks.end(),
+                      [](const auto &a, const auto &b) { return a.first < b.first; });
+        }
+        setCullState(false, false);
+        for (const auto &[_, entry] : visibleChunks) {
+            Vec3 worldOrigin = origin(entry.first);
+            Vec3 rel = worldOrigin - cam.position;
+            gl.Uniform3f(locOffset, float(rel.x), float(rel.y), float(rel.z));
+            if (!depthPass) {
+                Vec3 mod = wrapOrigin(worldOrigin);
+                gl.Uniform3f(sceneLocs.worldOriginMod, float(mod.x), float(mod.y), float(mod.z));
+            }
+            entry.second->draw();
+            recordDraw(*entry.second, 1);
+        }
     }
 
     // 2. Standalone RigidBody debug shapes.
-    if (!depthPass) {
-        pass.integer("terrainMode", 0);
-        pass.integer("useTriplanar", 0);
-        pass.uniform("roughness", .75f);
-        pass.uniform("metallic", 0.f);
-    }
-    for (size_t i = 1; i < bodies.size(); ++i) {
-        auto &b = bodies[i];
-        Vec3 rel = b.position - cam.position;
-        auto ext = b.extent();
-        if (!visibleInShadow(rel, length(ext)))
-            continue;
-        pass.uniform("offset", rel);
-        pass.uniform("scale", ext);
-        if (!depthPass)
-            pass.uniform("worldOriginMod", wrapOrigin(b.position));
-        draw(b.shape == Shape::Box ? box : sphere);
-    }
-
-    // 3. Scene entities (with interpolation, materials, probes and planar water).
-    if (entities) {
-        const double alpha = entities->interpolationAlpha();
-        for (auto &e : entities->entities()) {
-            if (!e->active() || !e->mesh || !e->mesh->visible || !e->mesh->asset ||
-                (depthPass && !e->mesh->castsShadow))
-                continue;
-            const auto &m = *e->mesh;
-            bool isWater = m.material && m.material->planarReflection;
-            if (skipPlanar && isWater)
-                continue;
-
-            const TransformComponent tr =
-                (entities->interpolateTransforms && e->body) ? e->transform.interpolated(alpha)
-                                                             : e->transform;
-            Vec3 rel = tr.position - cam.position;
-            double boundRadius = std::max({std::abs(tr.scale.x), std::abs(tr.scale.y),
-                                           std::abs(tr.scale.z)}) *
-                                 1.75;
-            if (!visibleInShadow(rel, boundRadius))
-                continue;
-
-            auto [it, fresh] = assets.try_emplace(m.asset, gl);
-            if (fresh)
-                it->second.upload(*m.asset);
-            auto r = tr.right(), f = tr.forward();
-            pass.uniform("axisX", r);
-            pass.uniform("axisY", cross(r, f));
-            pass.uniform("axisZ", f * (-1));
-            pass.uniform("offset", rel);
-            pass.uniform("scale", tr.scale);
-            if (!depthPass) {
-                pass.uniform("worldOriginMod", wrapOrigin(tr.position));
-                const MaterialAsset *mat = m.material.get();
-                bool usePbr = forcePbr || mat != nullptr;
-                Vec3 combinedTint = mat ? Vec3{m.tint.x * mat->baseColor.x,
-                                               m.tint.y * mat->baseColor.y,
-                                               m.tint.z * mat->baseColor.z}
-                                        : m.tint;
-                pass.uniform("tint", combinedTint);
-                pass.uniform("emission", m.emission + (mat ? mat->emission : 0.f));
-                pass.integer("pbrEnabled", usePbr ? 1 : 0);
-                pass.integer("terrainMode", 0);
-                pass.integer("hasUv", it->second.hasUvs() ? 1 : 0);
-                pass.integer("planarWater", (!skipPlanar && isWater && hasPlanarImage) ? 1 : 0);
-                if (mat) {
-                    pass.uniform("roughness", mat->roughness);
-                    pass.uniform("metallic", mat->metallic);
-                    pass.uniform("uvScale", mat->uvScale);
-                    pass.integer("useTriplanar", mat->triplanar ? 1 : 0);
-                    GLuint albedoId = mat->customAlbedo
-                                          ? textures.get(mat->customAlbedo)
-                                          : (mat->texture != ProceduralTexture::None
-                                                 ? textures.get(mat->texture, terrainSeed)
-                                                 : 0);
-                    pass.integer("hasAlbedoMap", albedoId ? 1 : 0);
-                    if (albedoId) {
-                        gl.ActiveTexture(Texture0 + 2);
-                        glBindTexture(GL_TEXTURE_2D, albedoId);
-                    }
-                    GLuint roughId =
-                        mat->customRoughness ? textures.get(mat->customRoughness) : 0;
-                    pass.integer("hasRoughnessMap", roughId ? 1 : 0);
-                    if (roughId) {
-                        gl.ActiveTexture(Texture0 + 3);
-                        glBindTexture(GL_TEXTURE_2D, roughId);
-                    }
-                } else {
-                    pass.uniform("roughness", .85f);
-                    pass.uniform("metallic", 0.f);
-                    pass.uniform("uvScale", 1.f);
-                    pass.integer("useTriplanar", 0);
-                    pass.integer("hasAlbedoMap", 0);
-                    pass.integer("hasRoughnessMap", 0);
-                }
-                float probeBlend = 0.f;
-                if (activeLocalProbe && localProbeRadius > 0.f) {
-                    double d = length(tr.position - localProbePos);
-                    probeBlend =
-                        float(smooth(double(localProbeRadius), double(localProbeRadius) * .35, d)) *
-                        localProbeIntensity;
-                }
-                pass.uniform("localProbeBlend", std::clamp(probeBlend, 0.f, 1.f));
-            }
-            draw(it->second);
+    if (bodies.size() > 1) {
+        gl.Uniform1i(locInst, 0);
+        if (!depthPass) {
+            gl.Uniform3f(sceneLocs.tint, 1.f, 1.f, 1.f);
+            gl.Uniform1f(sceneLocs.emission, 0.f);
+            gl.Uniform1f(sceneLocs.localProbeBlend, 0.f);
+            gl.Uniform1i(sceneLocs.terrainMode, 0);
+            gl.Uniform1i(sceneLocs.pbrEnabled, forcePbr ? 1 : 0);
+            gl.Uniform1i(sceneLocs.useTriplanar, 0);
+            gl.Uniform1i(sceneLocs.hasAlbedoMap, 0);
+            gl.Uniform1i(sceneLocs.hasRoughnessMap, 0);
+            gl.Uniform1i(sceneLocs.hasUv, 0);
+            gl.Uniform1i(sceneLocs.planarWater, 0);
+            gl.Uniform1f(sceneLocs.roughness, .75f);
+            gl.Uniform1f(sceneLocs.metallic, 0.f);
         }
+        setCullState(false, false);
+        for (size_t i = 1; i < bodies.size(); ++i) {
+            const auto &b = bodies[i];
+            Vec3 rel = b.position - cam.position;
+            auto ext = b.extent();
+            double r = length(ext);
+            if (cullBasis && !visibleInShadow(rel, r))
+                continue;
+            if (frustum && !frustum->containsSphere(rel, r))
+                continue;
+            gl.Uniform3f(locOffset, float(rel.x), float(rel.y), float(rel.z));
+            gl.Uniform3f(locCol0, float(ext.x), 0.f, 0.f);
+            gl.Uniform3f(locCol1, 0.f, float(ext.y), 0.f);
+            gl.Uniform3f(locCol2, 0.f, 0.f, float(ext.z));
+            if (!depthPass) {
+                Vec3 mod = wrapOrigin(b.position);
+                gl.Uniform3f(sceneLocs.worldOriginMod, float(mod.x), float(mod.y), float(mod.z));
+            }
+            auto &mesh = b.shape == Shape::Box ? box : sphere;
+            mesh.draw();
+            recordDraw(mesh, 1);
+        }
+    }
+
+    // 3. Auto-instanced scene entities + explicit InstancedMeshComponent batches.
+    if (!entities)
+        return;
+
+    auto computeProbeBlend = [&](Vec3 worldPos) -> float {
+        if (!activeLocalProbe || localProbeRadius <= 0.f)
+            return 0.f;
+        double d = length(worldPos - localProbePos);
+        return std::clamp(
+            float(smooth(double(localProbeRadius), double(localProbeRadius) * .35, d)) *
+                localProbeIntensity,
+            0.f, 1.f);
+    };
+
+    // Cull extracted regular entities for this pass.
+    visibleIndices.clear();
+    visibleIndices.reserve(frameItems.size());
+    for (std::size_t i = 0; i < frameItems.size(); ++i) {
+        const auto &item = frameItems[i];
+        if (depthMode == 1 && !item.castsShadow)
+            continue;
+        if (skipPlanar && item.key.isWater)
+            continue;
+        Vec3 rel = item.world.position - cam.position;
+        if (depthMode == 1) {
+            if (item.shadowMaxDist > 0.f && item.distSq > double(item.shadowMaxDist) * item.shadowMaxDist)
+                continue;
+            if (!visibleInShadow(rel, item.boundRadius))
+                continue;
+        } else {
+            if (item.maxDrawDist > 0.f && item.distSq > double(item.maxDrawDist) * item.maxDrawDist) {
+                if (stats && recordStats && !depthPass)
+                    ++stats->culledEntities;
+                continue;
+            }
+            if (frustum && !frustum->containsSphere(rel, item.boundRadius)) {
+                if (stats && recordStats && !depthPass)
+                    ++stats->culledEntities;
+                continue;
+            }
+        }
+        visibleIndices.push_back(i);
+    }
+
+    // Group visible regular entities by BatchKey so identical (Mesh, Material) share 1 draw call.
+    std::sort(visibleIndices.begin(), visibleIndices.end(), [&](std::size_t a, std::size_t b) {
+        const auto &ia = frameItems[a], &ib = frameItems[b];
+        if (depthPass) {
+            // Shadow/depth passes only care about mesh, doubleSided & winding (fewer batches!).
+            auto ta = std::tie(ia.key.mesh, ia.key.doubleSided, ia.key.flipped);
+            auto tb = std::tie(ib.key.mesh, ib.key.doubleSided, ib.key.flipped);
+            if (ta != tb)
+                return ta < tb;
+            return ia.distSq < ib.distSq;
+        }
+        if (ia.key != ib.key)
+            return ia.key < ib.key;
+        return ia.distSq < ib.distSq;
+    });
+
+    instanceScratch.clear();
+    batchScratch.clear();
+
+    auto appendInstance = [&](const WorldTransform &wt, Vec3 tint, float emission) {
+        Vec3 rel = wt.position - cam.position;
+        Vec3 mod = depthPass ? Vec3{} : wrapOrigin(wt.position);
+        float pb = depthPass ? 0.f : computeProbeBlend(wt.position);
+        InstanceGpu gpu{};
+        writeVec4(gpu.col0, wt.col0, float(rel.x));
+        writeVec4(gpu.col1, wt.col1, float(rel.y));
+        writeVec4(gpu.col2, wt.col2, float(rel.z));
+        writeVec4(gpu.tintEm, tint, emission);
+        writeVec4(gpu.originProbe, mod, pb);
+        instanceScratch.push_back(gpu);
+    };
+
+    // Pack regular entities into draw batches.
+    for (std::size_t idx = 0; idx < visibleIndices.size();) {
+        const auto &first = frameItems[visibleIndices[idx]];
+        std::size_t batchStart = instanceScratch.size();
+        double minDistSq = first.distSq;
+        std::size_t j = idx;
+        while (j < visibleIndices.size()) {
+            const auto &cur = frameItems[visibleIndices[j]];
+            bool same = depthPass
+                            ? (cur.key.mesh == first.key.mesh &&
+                               cur.key.doubleSided == first.key.doubleSided &&
+                               cur.key.flipped == first.key.flipped)
+                            : (cur.key == first.key);
+            if (!same)
+                break;
+            appendInstance(cur.world, cur.tint, cur.emission);
+            minDistSq = std::min(minDistSq, cur.distSq);
+            ++j;
+        }
+        batchScratch.push_back({first.key, batchStart, instanceScratch.size() - batchStart, minDistSq});
+        idx = j;
+    }
+
+    // Pack explicit InstancedMeshComponent batches with 64-instance cluster culling!
+    for (auto &[id, cache] : instancedCaches) {
+        auto *e = entities->find(id);
+        if (!e || !e->instancedMesh || !e->instancedMesh->visible || !e->instancedMesh->asset)
+            continue;
+        const auto &im = *e->instancedMesh;
+        if (depthMode == 1 && !im.castsShadow)
+            continue;
+        const MaterialAsset *mat = im.material.get();
+        bool isWater = mat && mat->planarReflection;
+        if (skipPlanar && isWater)
+            continue;
+        GpuMesh &gpu = ensureAsset(im.asset);
+        BatchKey key;
+        key.mesh = &gpu;
+        key.roughness = mat ? mat->roughness : .85f;
+        key.metallic = mat ? mat->metallic : 0.f;
+        key.uvScale = mat ? mat->uvScale : 1.f;
+        key.pbr = forcePbr || mat != nullptr;
+        key.triplanar = mat ? mat->triplanar : false;
+        key.doubleSided = im.doubleSided || (mat && mat->doubleSided);
+        key.flipped = false;
+        key.isWater = isWater;
+        if (mat && !depthPass) {
+            key.albedoTex = mat->customAlbedo
+                                ? textures.get(mat->customAlbedo)
+                                : (mat->texture != ProceduralTexture::None
+                                       ? textures.get(mat->texture, terrainSeed)
+                                       : 0);
+            key.roughTex = mat->customRoughness ? textures.get(mat->customRoughness) : 0;
+        }
+        double maxDistSq =
+            (depthMode == 1 ? double(im.shadowMaxDistance) : double(im.maxDrawDistance));
+        maxDistSq *= maxDistSq;
+
+        std::size_t batchStart = instanceScratch.size();
+        double minDistSq = 1e18;
+        for (const auto &cluster : cache.clusters) {
+            Vec3 cRel = cluster.center - cam.position;
+            if (depthMode == 1) {
+                if (!visibleInShadow(cRel, cluster.radius))
+                    continue;
+            } else if (frustum && !frustum->containsSphere(cRel, cluster.radius)) {
+                if (stats && recordStats && !depthPass)
+                    stats->culledEntities += unsigned(cluster.count);
+                continue;
+            }
+            for (std::size_t k = cluster.start; k < cluster.start + cluster.count; ++k) {
+                const auto &inst = cache.items[k];
+                Vec3 rel = inst.world.position - cam.position;
+                double d2 = dot(rel, rel);
+                if (maxDistSq > 0. && d2 > maxDistSq) {
+                    if (stats && recordStats && !depthPass)
+                        ++stats->culledEntities;
+                    continue;
+                }
+                if (depthMode == 1) {
+                    if (!visibleInShadow(rel, inst.boundRadius))
+                        continue;
+                } else if (frustum && !frustum->containsSphere(rel, inst.boundRadius)) {
+                    if (stats && recordStats && !depthPass)
+                        ++stats->culledEntities;
+                    continue;
+                }
+                appendInstance(inst.world, inst.tint, inst.emission);
+                minDistSq = std::min(minDistSq, d2);
+            }
+        }
+        if (instanceScratch.size() > batchStart)
+            batchScratch.push_back(
+                {key, batchStart, instanceScratch.size() - batchStart, minDistSq});
+    }
+
+    if (batchScratch.empty())
+        return;
+
+    // Sort batches front-to-back in the color pass to maximize hardware Early-Z rejection.
+    if (!depthPass && batchScratch.size() > 1) {
+        std::sort(batchScratch.begin(), batchScratch.end(),
+                  [](const DrawBatch &a, const DrawBatch &b) { return a.minDistSq < b.minDistSq; });
+    }
+
+    // Single orphaned upload of every visible instance for this pass.
+    uploadInstances(instanceScratch);
+    gl.Uniform1i(locInst, 1);
+
+    // Track material & texture state across batches to avoid redundant driver calls.
+    GLuint boundTex2 = 0, boundTex3 = 0;
+    bool matBound = false;
+    BatchKey lastKey{};
+    if (!depthPass)
+        gl.Uniform1i(sceneLocs.terrainMode, 0);
+
+    for (const auto &batch : batchScratch) {
+        setCullState(batch.key.doubleSided, batch.key.flipped);
+        if (!depthPass) {
+            bool matChanged = !matBound || batch.key.albedoTex != lastKey.albedoTex ||
+                              batch.key.roughTex != lastKey.roughTex ||
+                              batch.key.roughness != lastKey.roughness ||
+                              batch.key.metallic != lastKey.metallic ||
+                              batch.key.uvScale != lastKey.uvScale ||
+                              batch.key.pbr != lastKey.pbr ||
+                              batch.key.triplanar != lastKey.triplanar ||
+                              batch.key.isWater != lastKey.isWater;
+            if (matChanged) {
+                gl.Uniform1i(sceneLocs.pbrEnabled, batch.key.pbr ? 1 : 0);
+                gl.Uniform1f(sceneLocs.roughness, batch.key.roughness);
+                gl.Uniform1f(sceneLocs.metallic, batch.key.metallic);
+                gl.Uniform1f(sceneLocs.uvScale, batch.key.uvScale);
+                gl.Uniform1i(sceneLocs.useTriplanar, batch.key.triplanar ? 1 : 0);
+                gl.Uniform1i(sceneLocs.hasAlbedoMap, batch.key.albedoTex ? 1 : 0);
+                gl.Uniform1i(sceneLocs.hasRoughnessMap, batch.key.roughTex ? 1 : 0);
+                gl.Uniform1i(sceneLocs.planarWater,
+                             (!skipPlanar && batch.key.isWater && hasPlanarImage) ? 1 : 0);
+                if (batch.key.albedoTex && batch.key.albedoTex != boundTex2) {
+                    gl.ActiveTexture(Texture0 + 2);
+                    glBindTexture(GL_TEXTURE_2D, batch.key.albedoTex);
+                    boundTex2 = batch.key.albedoTex;
+                }
+                if (batch.key.roughTex && batch.key.roughTex != boundTex3) {
+                    gl.ActiveTexture(Texture0 + 3);
+                    glBindTexture(GL_TEXTURE_2D, batch.key.roughTex);
+                    boundTex3 = batch.key.roughTex;
+                }
+                lastKey = batch.key;
+                matBound = true;
+            }
+            gl.Uniform1i(sceneLocs.hasUv, batch.key.mesh->hasUvs() ? 1 : 0);
+        }
+        batch.key.mesh->bindInstanceRange(instanceVbo, batch.start * sizeof(InstanceGpu),
+                                          sizeof(InstanceGpu));
+        batch.key.mesh->drawInstanced(GLsizei(batch.count));
+        recordDraw(*batch.key.mesh, unsigned(batch.count));
+        if (stats && recordStats && !depthPass)
+            ++stats->instancedBatches;
     }
 }
 } // namespace starta
