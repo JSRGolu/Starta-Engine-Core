@@ -208,6 +208,18 @@ void Scene::tick(double dt, const GameInput &frame) {
         }
     }
     clock.advance(dt, [&](double step) { fixed(step); });
+    // Advance deterministic particle emitters and 3D ribbon trails at latest world poses.
+    for (auto &e : objects) {
+        if (!e->active())
+            continue;
+        if (e->particles || e->trail) {
+            WorldTransform wt = worldTransform(*e, interpolateTransforms);
+            if (e->particles)
+                e->particles->step(dt, wt.position, unit(wt.col1, {0, 1, 0}));
+            if (e->trail)
+                e->trail->step(dt, wt.position);
+        }
+    }
     if (auto target = find(cameraTarget)) {
         auto pos = worldTransform(*target, interpolateTransforms).position;
         rig.follow(pos, dt);

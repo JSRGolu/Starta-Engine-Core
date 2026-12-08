@@ -24,8 +24,9 @@
 #include <vector>
 namespace starta {
 /// High-throughput OpenGL 3.3 Core renderer with 6-plane frustum culling, automatic and explicit
-/// GPU instancing, 6-channel PBR texture mapping, 128-bone GPU skeletal skinning, indexed meshes,
-/// UBO globals, back-face culling, and Early-Z sky rejection.
+/// GPU instancing, 6-channel PBR texture mapping, 128-bone GPU skeletal skinning, alpha-cutout
+/// shadows, sorted translucent PBR glass/additive blending, GPU-instanced HDR particles, 3D ribbon
+/// trails, and dynamic Rayleigh/Mie atmospheric sky + analytic height fog.
 class Scene;
 class Renderer {
     struct LightBasis {
@@ -43,7 +44,13 @@ class Renderer {
         float tintEm[4];      // rgb = combined tint, a = emission
         float originProbe[4]; // xyz = worldOriginMod, w = localProbeBlend
     };
-    // Exact 640-byte std140 UBO layout matching FrameBlock in LightingShaders.hpp.
+    // Exact 48-byte per-particle GPU billboard instance payload (attributes 1..3, divisor 1).
+    struct ParticleGpu {
+        float posSize[4];    // xyz = relPos, w = size
+        float colorAlpha[4]; // rgb = linear HDR color, a = alpha
+        float velRot[4];     // xyz = vel (if stretched), w = rotRad or -stretchFactor
+    };
+    // Exact 688-byte std140 UBO layout matching FrameBlock in LightingShaders.hpp.
     struct FrameBlock {
         float forwardAspect[4];
         float rightFocal[4];
@@ -64,20 +71,29 @@ class Renderer {
         float lampColInner[8][4];
         float lampDirOuter[8][4];
         float lightMeta[4];
+        float heightFogParams[4];
+        float heightFogColorSun[4];
+        float skyMeta[4];
     };
     struct SceneLocs {
         GLint offset, col0, col1, col2, worldOriginMod, tint, emission, localProbeBlend;
         GLint depthPass, instanced, skinned;
         GLint roughness, metallic, uvScale, normalStrength, heightScale, aoStrength, emissiveColor;
+        GLint opacity, alphaCutoff, alphaMode;
         GLint pbrEnabled, terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv,
             planarWater, hasNormalMap, hasHeightMap, hasEmissiveMap, hasAoMap, packedMr;
     };
     struct DepthLocs {
         GLint offset, col0, col1, col2, depthPass, instanced, skinned;
+        GLint uvScale, alphaCutoff, alphaTest;
     };
     struct SkyLocs {
-        GLint forward, right, sunDirection, sunlight, horizonColor, zenithColor;
-        GLint aspect, focal, linearOutput;
+        GLint forward, right, sunDirection, sunlight, horizonColor, zenithColor, heightFogColor;
+        GLint aspect, focal, timeSec, cloudCoverage, cloudSpeed, heightFogDensity;
+        GLint linearOutput, nightStars;
+    };
+    struct ParticleLocs {
+        GLint spriteTex, isAdditive;
     };
     struct AssetKey {
         MeshAsset mesh;
@@ -92,6 +108,9 @@ class Renderer {
         float roughness = .85f, metallic = 0.f, uvScale = 1.f;
         float normalStrength = 1.f, heightScale = 0.f, aoStrength = 1.f;
         float emissiveR = 1.f, emissiveG = 1.f, emissiveB = 1.f;
+        float opacity = 1.f, alphaCutoff = .5f;
+        AlphaMode alphaMode = AlphaMode::Opaque;
+        BlendStyle blendStyle = BlendStyle::Alpha;
         bool pbr = false, triplanar = false, doubleSided = false, flipped = false, isWater = false,
              packedMr = false;
         bool operator==(const BatchKey &) const = default;
@@ -129,30 +148,43 @@ class Renderer {
         WorldTransform lastEntityWorld{};
         bool initialized = false;
     };
+    struct ParticleBatchItem {
+        GLuint spriteTex = 0;
+        BlendStyle blend = BlendStyle::Additive;
+        double distSq = 0;
+        ParticleGpu gpu{};
+    };
 
     EventQueue retirements;
     std::vector<Subscription> connections;
     GlFunctions &gl;
-    ShaderProgram scene, sky, depthOnly;
+    ShaderProgram scene, sky, depthOnly, particleProg, trailProg;
     SceneLocs sceneLocs{};
     DepthLocs depthLocs{};
     SkyLocs skyLocs{};
+    ParticleLocs particleLocs{};
     GLuint frameUbo = 0, boneUbo = 0, instanceVbo = 0;
-    std::size_t instanceVboCapacity = 0;
+    GLuint particleQuadVao = 0, particleQuadVbo = 0, particleInstanceVbo = 0;
+    std::size_t instanceVboCapacity = 0, particleVboCapacity = 0;
     ShadowMap shadowMap;
     SkyProbe skyProbe;
     TextureCache textures;
     RenderTarget planarTarget;
     std::map<std::uint64_t, std::unique_ptr<SkyProbe>> localProbes;
     std::map<std::uint64_t, InstancedCache> instancedCaches;
-    GpuMesh sphere, box, skyTriangle;
+    GpuMesh sphere, box, skyTriangle, trailGpu;
     std::map<AssetKey, GpuMesh> assets;
     std::unordered_map<Coord, GpuMesh, CoordHash> tiles;
     // Reusable per-frame scratch buffers (zero per-frame heap churn after warmup).
     std::vector<ExtractedItem> frameItems;
+    std::vector<ExtractedItem> translucentItems;
     std::vector<SkinnedItem> skinnedItems;
+    std::vector<SkinnedItem> translucentSkinnedItems;
     std::vector<std::size_t> visibleIndices;
     std::vector<InstanceGpu> instanceScratch;
+    std::vector<ParticleBatchItem> particleScratch;
+    std::vector<ParticleGpu> particleUpload;
+    Mesh trailVertScratch;
     struct DrawBatch {
         BatchKey key;
         std::size_t start = 0, count = 0;
@@ -167,16 +199,22 @@ class Renderer {
     double elapsedTime = 0;
 
     void resolveLocs();
+    void initParticleQuad();
     GpuMesh &ensureAsset(const MeshAsset &, const UvAsset & = {}, const SkinDataPtr & = {});
     BatchKey buildBatchKey(GpuMesh &gpu, const MaterialAsset *mat, bool allowPbr, bool doubleSided,
                            bool flipped, bool skipTextures = false);
     void uploadInstances(std::span<const InstanceGpu>);
+    void uploadParticles(std::span<const ParticleGpu>);
     void populateLights(FrameBlock &, const Camera &, Vec3 forward, const Scene *);
     void extractFrame(const Camera &, const Scene *, bool allowPbr);
     void drawGeometry(const Camera &, std::span<const RigidBody>, const Scene *, int depthMode,
                       const LightBasis *cullBasis, const Frustum *frustum, bool skipPlanar,
                       bool forcePbr, bool recordStats, const SkyProbe *activeLocalProbe,
                       Vec3 localProbePos, float localProbeRadius, float localProbeIntensity);
+    void drawTranslucent(const Camera &, const Frustum *, bool skipPlanar, bool recordStats,
+                         const SkyProbe *activeLocalProbe, Vec3 localProbePos,
+                         float localProbeRadius, float localProbeIntensity);
+    void drawParticlesAndTrails(const Camera &, const Scene *, const Frustum *, bool recordStats);
     void renderPass(const Camera &, Vec3 forward, Vec3 right, std::span<const RigidBody>,
                     PixelSize viewport, double aspect, const Projection &, int radius, bool wire,
                     const Scene *, bool outputLinear, bool allowPbr, bool skipPlanar,
@@ -206,7 +244,7 @@ class Renderer {
     void cleanup(std::size_t budget) { retirements.dispatch(budget); }
     void upload(Coord, const Mesh &);
     void release(Coord);
-    /// Advances animation clock (e.g. subtle planar water ripples).
+    /// Advances animation clock (water ripples, scrolling clouds, twinkling stars).
     void advanceTime(double dt) { elapsedTime += dt; }
     /// Draws into the bound framebuffer with a viewport of width x height.
     void render(const Camera &, std::span<const RigidBody>, unsigned width, unsigned height,

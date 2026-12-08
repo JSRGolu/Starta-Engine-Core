@@ -4,10 +4,12 @@
 #include "scene/ColliderComponent.hpp"
 #include "scene/InstancedMeshComponent.hpp"
 #include "scene/MeshComponent.hpp"
+#include "scene/ParticleEmitterComponent.hpp"
 #include "scene/PointLightComponent.hpp"
 #include "scene/ReflectionProbeComponent.hpp"
 #include "scene/RigidBodyComponent.hpp"
 #include "scene/SkinnedMeshComponent.hpp"
+#include "scene/TrailComponent.hpp"
 #include "scene/TransformComponent.hpp"
 #include <cstdint>
 #include <memory>
@@ -51,6 +53,8 @@ class Entity {
     std::optional<InstancedMeshComponent> instancedMesh;
     std::optional<SkinnedMeshComponent> skinnedMesh;
     std::optional<AudioSourceComponent> audioSource;
+    std::optional<ParticleEmitterComponent> particles;
+    std::optional<TrailComponent> trail;
     std::optional<RigidBodyComponent> body;
     std::optional<ColliderComponent> collider;
     Scene &scene() const { return parent; }

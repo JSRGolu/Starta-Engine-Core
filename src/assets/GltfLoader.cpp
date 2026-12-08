@@ -504,9 +504,12 @@ LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
             m->roughness = 1.f;
             m->metallic = 0.f;
             if (const Json *pbr = mj.get("pbrMetallicRoughness")) {
-                if (const Json *bcf = pbr->get("baseColorFactor"); bcf && bcf->asArr().size() >= 3)
+                if (const Json *bcf = pbr->get("baseColorFactor"); bcf && bcf->asArr().size() >= 3) {
                     m->baseColor = {bcf->asArr()[0].asNum(1.), bcf->asArr()[1].asNum(1.),
                                     bcf->asArr()[2].asNum(1.)};
+                    if (bcf->asArr().size() >= 4)
+                        m->opacity = std::clamp(float(bcf->asArr()[3].asNum(1.)), 0.f, 1.f);
+                }
                 if (const Json *mf = pbr->get("metallicFactor"))
                     m->metallic = std::clamp(float(mf->asNum(1.)), 0.f, 1.f);
                 else
@@ -559,6 +562,17 @@ LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
             }
             if (const Json *ds = mj.get("doubleSided"))
                 m->doubleSided = ds->asBool(false);
+            if (const Json *am = mj.get("alphaMode")) {
+                const std::string &mode = am->asStr();
+                if (mode == "MASK")
+                    m->alphaMode = AlphaMode::Mask;
+                else if (mode == "BLEND")
+                    m->alphaMode = AlphaMode::Blend;
+                else
+                    m->alphaMode = AlphaMode::Opaque;
+            }
+            if (const Json *ac = mj.get("alphaCutoff"))
+                m->alphaCutoff = std::clamp(float(ac->asNum(0.5)), 0.f, 1.f);
             if (const Json *ex = mj.get("extras")) {
                 if (const Json *ht = ex->get("heightTexture"))
                     if (const Json *idx = ht->get("index")) {

@@ -75,9 +75,13 @@ SkyProbe::~SkyProbe() {
         glDeleteTextures(1, &cubemap);
 }
 void SkyProbe::updateSky(ShaderProgram &skyShader, const GpuMesh &skyTriangle, Vec3 sunDirection,
-                         Vec3 sunlight, Vec3 horizonColor, Vec3 zenithColor) {
+                         Vec3 sunlight, Vec3 horizonColor, Vec3 zenithColor, float timeSec,
+                         float cloudCoverage, float cloudSpeed, bool nightStars,
+                         Vec3 heightFogColor, float heightFogDensity) {
     if (valid && approx(sunDirection, lastSun) && approx(sunlight, lastSunlight) &&
-        approx(horizonColor, lastHorizon) && approx(zenithColor, lastZenith))
+        approx(horizonColor, lastHorizon) && approx(zenithColor, lastZenith) &&
+        approx(heightFogColor, lastFogCol) && std::abs(cloudCoverage - lastCloud) < 1e-4f &&
+        std::abs(heightFogDensity - lastFogDens) < 1e-4f && nightStars == lastStars)
         return;
     GLint prevDraw = 0;
     glGetIntegerv(DrawFramebufferBinding, &prevDraw);
@@ -89,6 +93,12 @@ void SkyProbe::updateSky(ShaderProgram &skyShader, const GpuMesh &skyTriangle, V
     skyShader.uniform("sunlight", sunlight);
     skyShader.uniform("horizonColor", horizonColor);
     skyShader.uniform("zenithColor", zenithColor);
+    skyShader.uniform("heightFogColor", heightFogColor);
+    skyShader.uniform("timeSec", timeSec);
+    skyShader.uniform("cloudCoverage", cloudCoverage);
+    skyShader.uniform("cloudSpeed", cloudSpeed);
+    skyShader.uniform("heightFogDensity", heightFogDensity);
+    skyShader.integer("nightStars", nightStars ? 1 : 0);
     skyShader.integer("linearOutput", 1);
 
     for (int f = 0; f < 6; ++f) {
@@ -106,6 +116,10 @@ void SkyProbe::updateSky(ShaderProgram &skyShader, const GpuMesh &skyTriangle, V
     lastSunlight = sunlight;
     lastHorizon = horizonColor;
     lastZenith = zenithColor;
+    lastFogCol = heightFogColor;
+    lastCloud = cloudCoverage;
+    lastFogDens = heightFogDensity;
+    lastStars = nightStars;
     valid = true;
 }
 void SkyProbe::beginFace(int face, Vec3 &outForward, Vec3 &outRight) const {

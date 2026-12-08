@@ -1,6 +1,7 @@
 #pragma once
 #include "render/GlFunctions.hpp"
 #include "render/MaterialAsset.hpp"
+#include "scene/ParticleEmitterComponent.hpp"
 #include <cstdint>
 #include <map>
 #include <utility>
@@ -15,8 +16,9 @@ class TextureCache {
     std::map<std::pair<ProceduralTexture, std::uint64_t>, GLuint> procedural;
     std::map<std::pair<ProceduralTexture, std::uint64_t>, GLuint> proceduralNormal;
     std::map<std::pair<ProceduralTexture, std::uint64_t>, GLuint> proceduralHeight;
+    std::map<ParticleSprite, GLuint> particleSprites;
     std::map<TextureImagePtr, GLuint, std::owner_less<TextureImagePtr>> custom;
-    GLuint upload(const TextureImage &);
+    GLuint upload(const TextureImage &, bool clampEdges = false);
 
   public:
     explicit TextureCache(GlFunctions &);
@@ -29,18 +31,21 @@ class TextureCache {
                                        unsigned size = 256);
     static TextureImage generateNormal(ProceduralTexture, std::uint64_t seed = 0,
                                        unsigned size = 256, float strength = 3.2f);
+    static TextureImage generateParticleSprite(ParticleSprite, unsigned size = 64);
     GLuint whiteTexture() const { return white; }
     GLuint flatNormalTexture() const { return flatNormal; }
     GLuint blackTexture() const { return black; }
     GLuint get(ProceduralTexture, std::uint64_t seed = 0);
     GLuint getNormal(ProceduralTexture, std::uint64_t seed = 0);
     GLuint getHeight(ProceduralTexture, std::uint64_t seed = 0);
+    GLuint getParticleSprite(ParticleSprite);
     GLuint get(const TextureImagePtr &);
     /// Releases custom textures no longer referenced by any MaterialAsset.
     void prune();
     float anisotropy() const { return maxAnisotropy; }
     std::size_t cachedCount() const {
-        return procedural.size() + proceduralNormal.size() + proceduralHeight.size() + custom.size();
+        return procedural.size() + proceduralNormal.size() + proceduralHeight.size() +
+               particleSprites.size() + custom.size();
     }
 };
 } // namespace starta

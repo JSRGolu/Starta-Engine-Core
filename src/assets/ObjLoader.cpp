@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -25,13 +26,90 @@ std::string toLower(std::string s) {
 }
 
 bool readFileText(const std::filesystem::path &path, std::string &out) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in)
         return false;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    out = ss.str();
+    auto sz = in.tellg();
+    if (sz <= 0)
+        return false;
+    out.resize(static_cast<std::size_t>(sz));
+    in.seekg(0);
+    return bool(in.read(out.data(), sz));
+}
+
+inline void skipSpaces(const char *&p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r'))
+        ++p;
+}
+
+inline bool parseDoubleFast(const char *&p, const char *end, double &out) {
+    skipSpaces(p, end);
+    if (p >= end)
+        return false;
+    const char *start = p;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        ++p;
+    } else if (*p == '+') {
+        ++p;
+    }
+    if (p >= end || ((*p < '0' || *p > '9') && *p != '.')) {
+        p = start;
+        return false;
+    }
+    double val = 0.;
+    while (p < end && *p >= '0' && *p <= '9') {
+        val = val * 10. + double(*p - '0');
+        ++p;
+    }
+    if (p < end && *p == '.') {
+        ++p;
+        double scale = 0.1;
+        while (p < end && *p >= '0' && *p <= '9') {
+            val += double(*p - '0') * scale;
+            scale *= 0.1;
+            ++p;
+        }
+    }
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        ++p;
+        int expSign = 1;
+        if (p < end && *p == '-') {
+            expSign = -1;
+            ++p;
+        } else if (p < end && *p == '+') {
+            ++p;
+        }
+        int expVal = 0;
+        while (p < end && *p >= '0' && *p <= '9') {
+            expVal = expVal * 10 + (*p - '0');
+            ++p;
+        }
+        val *= std::pow(10.0, expSign * expVal);
+    }
+    out = neg ? -val : val;
     return true;
+}
+
+inline int parseIntFast(const char *&p, const char *end, bool &ok) {
+    ok = false;
+    if (p >= end)
+        return 0;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        ++p;
+    } else if (*p == '+') {
+        ++p;
+    }
+    int v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        ++p;
+        ok = true;
+    }
+    return neg ? -v : v;
 }
 
 struct MtlTexArg {
@@ -145,6 +223,15 @@ void parseMtlText(std::string_view mtlText, const std::filesystem::path &baseDir
             cur->roughness = std::clamp(std::sqrt(2.f / (ns + 2.f)), .04f, 1.f);
         } else if (cmdLow == "pm") {
             cur->metallic = std::clamp(std::strtof(rest.c_str(), nullptr), 0.f, 1.f);
+        } else if (cmdLow == "d") {
+            cur->opacity = std::clamp(std::strtof(rest.c_str(), nullptr), 0.f, 1.f);
+            if (cur->opacity < 0.999f)
+                cur->alphaMode = AlphaMode::Blend;
+        } else if (cmdLow == "tr") {
+            float tr = std::clamp(std::strtof(rest.c_str(), nullptr), 0.f, 1.f);
+            cur->opacity = 1.f - tr;
+            if (cur->opacity < 0.999f)
+                cur->alphaMode = AlphaMode::Blend;
         } else if (cmdLow == "map_kd") {
             auto arg = parseMtlTextureLine(rest);
             if (auto img = loadTex(arg.filename, true))
@@ -185,7 +272,7 @@ struct ObjIndex {
     int v = -1, vt = -1, vn = -1;
 };
 
-int resolveObjIdx(int raw, std::size_t count) {
+inline int resolveObjIdx(int raw, std::size_t count) {
     if (raw > 0)
         return raw - 1;
     if (raw < 0)
@@ -193,34 +280,47 @@ int resolveObjIdx(int raw, std::size_t count) {
     return -1;
 }
 
-ObjIndex parseFaceCorner(std::string_view tok, std::size_t nv, std::size_t nvt, std::size_t nvn) {
+inline ObjIndex parseFaceCornerFast(const char *&p, const char *end, std::size_t nv,
+                                    std::size_t nvt, std::size_t nvn) {
     ObjIndex idx;
-    auto s1 = tok.find('/');
-    auto parseNum = [](std::string_view s) -> int {
-        if (s.empty())
-            return 0;
-        return std::atoi(std::string(s).c_str());
-    };
-    if (s1 == std::string_view::npos) {
-        idx.v = resolveObjIdx(parseNum(tok), nv);
+    bool ok = false;
+    int vRaw = parseIntFast(p, end, ok);
+    if (!ok)
         return idx;
+    idx.v = resolveObjIdx(vRaw, nv);
+    if (p < end && *p == '/') {
+        ++p;
+        if (p < end && *p != '/' && *p != ' ' && *p != '\t' && *p != '\r') {
+            int vtRaw = parseIntFast(p, end, ok);
+            if (ok)
+                idx.vt = resolveObjIdx(vtRaw, nvt);
+        }
+        if (p < end && *p == '/') {
+            ++p;
+            if (p < end && *p != ' ' && *p != '\t' && *p != '\r') {
+                int vnRaw = parseIntFast(p, end, ok);
+                if (ok)
+                    idx.vn = resolveObjIdx(vnRaw, nvn);
+            }
+        }
     }
-    idx.v = resolveObjIdx(parseNum(tok.substr(0, s1)), nv);
-    auto s2 = tok.find('/', s1 + 1);
-    if (s2 == std::string_view::npos) {
-        idx.vt = resolveObjIdx(parseNum(tok.substr(s1 + 1)), nvt);
-    } else {
-        idx.vt = resolveObjIdx(parseNum(tok.substr(s1 + 1, s2 - s1 - 1)), nvt);
-        idx.vn = resolveObjIdx(parseNum(tok.substr(s2 + 1)), nvn);
-    }
+    while (p < end && *p != ' ' && *p != '\t' && *p != '\r')
+        ++p;
     return idx;
 }
+
+struct SmoothVertRef {
+    std::size_t meshVertexIdx;
+    int posIdx;
+    std::uint32_t smoothGroup;
+};
 
 struct SubBuilder {
     std::string name;
     std::string matName;
     std::shared_ptr<Mesh> mesh = std::make_shared<Mesh>();
     std::shared_ptr<std::vector<float>> uvs = std::make_shared<std::vector<float>>();
+    std::vector<SmoothVertRef> smoothRefs;
     bool hasAnyUv = false;
 };
 
@@ -246,10 +346,15 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObj(const std::filesystem::path &path
 LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
                                                      std::string_view mtlText,
                                                      const std::filesystem::path &baseDir) {
+    // Reserve heuristically from byte size to avoid repeated reallocations on huge 50MB+ meshes.
+    const std::size_t estVerts = objText.size() / 96 + 64;
     std::vector<Vec3> positions;
     std::vector<Vec3> colors;
     std::vector<Vec3> normals;
     std::vector<std::array<float, 2>> texcoords;
+    positions.reserve(estVerts);
+    colors.reserve(estVerts);
+    texcoords.reserve(estVerts);
 
     std::unordered_map<std::string, std::shared_ptr<MaterialAsset>> materials;
     std::unordered_map<std::string, TextureImagePtr> texMemo;
@@ -258,10 +363,12 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
 
     std::string currentObj = "mesh";
     std::string currentMat;
+    std::uint32_t smoothGroup = 0;
     std::unordered_map<std::string, std::size_t> builderIndex;
     std::vector<SubBuilder> builders;
+    SubBuilder *activeBuilder = nullptr;
 
-    auto getBuilder = [&]() -> SubBuilder & {
+    auto selectBuilder = [&]() -> SubBuilder & {
         std::string key = currentObj + "\x1f" + currentMat;
         if (auto it = builderIndex.find(key); it != builderIndex.end())
             return builders[it->second];
@@ -270,79 +377,106 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
         return builders.back();
     };
 
-    std::istringstream in{std::string(objText)};
-    std::string line;
+    // Accumulates area-weighted smooth vertex normals keyed by (smoothGroup << 32 | posIdx).
+    std::unordered_map<std::uint64_t, Vec3> smoothNormalAccum;
+
     std::vector<ObjIndex> poly;
-    while (std::getline(in, line)) {
-        if (auto hash = line.find('#'); hash != std::string::npos)
-            line.resize(hash);
-        line = trim(line);
-        if (line.empty())
+    poly.reserve(16);
+
+    const char *cur = objText.data();
+    const char *const endAll = cur + objText.size();
+
+    while (cur < endAll) {
+        const char *lineEnd = cur;
+        while (lineEnd < endAll && *lineEnd != '\n')
+            ++lineEnd;
+        const char *p = cur;
+        const char *e = lineEnd;
+        cur = (lineEnd < endAll) ? (lineEnd + 1) : endAll;
+
+        skipSpaces(p, e);
+        if (p >= e || *p == '#')
             continue;
-        std::istringstream ls(line);
-        std::string cmd;
-        ls >> cmd;
-        if (cmd == "v") {
-            double x = 0, y = 0, z = 0, r = 1, g = 1, b = 1;
-            if (ls >> x >> y >> z) {
-                positions.push_back({x, y, z});
-                if (ls >> r >> g >> b)
-                    colors.push_back({r, g, b});
-                else
-                    colors.push_back({1, 1, 1});
+
+        // Trim inline comments only if '#' appears on the line
+        for (const char *c = p; c < e; ++c) {
+            if (*c == '#') {
+                e = c;
+                break;
             }
-        } else if (cmd == "vn") {
-            double x = 0, y = 1, z = 0;
-            if (ls >> x >> y >> z)
-                normals.push_back(unit({x, y, z}));
-        } else if (cmd == "vt") {
-            float u = 0, v = 0;
-            if (ls >> u >> v)
-                texcoords.push_back({u, v});
-        } else if (cmd == "o" || cmd == "g") {
-            std::string rest;
-            std::getline(ls, rest);
-            rest = trim(rest);
-            if (!rest.empty())
-                currentObj = rest;
-        } else if (cmd == "mtllib") {
-            std::string rest;
-            std::getline(ls, rest);
-            rest = trim(rest);
-            if (!rest.empty() && !baseDir.empty()) {
-                std::string loaded;
-                if (readFileText(baseDir / rest, loaded))
-                    parseMtlText(loaded, baseDir, materials, texMemo);
+        }
+
+        const char c0 = *p;
+        if (c0 == 'v' && p + 1 < e) {
+            const char c1 = p[1];
+            if (c1 == ' ' || c1 == '\t') {
+                p += 2;
+                double x = 0, y = 0, z = 0, r = 1, g = 1, b = 1;
+                if (parseDoubleFast(p, e, x) && parseDoubleFast(p, e, y) &&
+                    parseDoubleFast(p, e, z)) {
+                    positions.push_back({x, y, z});
+                    if (parseDoubleFast(p, e, r) && parseDoubleFast(p, e, g) &&
+                        parseDoubleFast(p, e, b))
+                        colors.push_back({r, g, b});
+                    else
+                        colors.push_back({1, 1, 1});
+                }
+                continue;
             }
-        } else if (cmd == "usemtl") {
-            std::string rest;
-            std::getline(ls, rest);
-            currentMat = trim(rest);
-        } else if (cmd == "f") {
+            if (c1 == 't' && p + 2 < e && (p[2] == ' ' || p[2] == '\t')) {
+                p += 3;
+                double u = 0, v = 0;
+                if (parseDoubleFast(p, e, u) && parseDoubleFast(p, e, v))
+                    texcoords.push_back({float(u), float(v)});
+                continue;
+            }
+            if (c1 == 'n' && p + 2 < e && (p[2] == ' ' || p[2] == '\t')) {
+                p += 3;
+                double x = 0, y = 1, z = 0;
+                if (parseDoubleFast(p, e, x) && parseDoubleFast(p, e, y) &&
+                    parseDoubleFast(p, e, z))
+                    normals.push_back(unit({x, y, z}));
+                continue;
+            }
+        } else if (c0 == 'f' && p + 1 < e && (p[1] == ' ' || p[1] == '\t')) {
+            p += 2;
             poly.clear();
-            std::string tok;
-            while (ls >> tok) {
-                auto idx = parseFaceCorner(tok, positions.size(), texcoords.size(), normals.size());
+            while (p < e) {
+                skipSpaces(p, e);
+                if (p >= e)
+                    break;
+                auto idx = parseFaceCornerFast(p, e, positions.size(), texcoords.size(),
+                                               normals.size());
                 if (idx.v >= 0 && std::size_t(idx.v) < positions.size())
                     poly.push_back(idx);
             }
             if (poly.size() < 3)
                 continue;
-            SubBuilder &sb = getBuilder();
+            if (!activeBuilder)
+                activeBuilder = &selectBuilder();
+            SubBuilder &sb = *activeBuilder;
             for (std::size_t i = 1; i + 1 < poly.size(); ++i) {
                 ObjIndex tri[3] = {poly[0], poly[i], poly[i + 1]};
                 Vec3 p0 = positions[tri[0].v], p1 = positions[tri[1].v], p2 = positions[tri[2].v];
-                Vec3 faceN = unit(cross(p1 - p0, p2 - p0));
+                Vec3 rawCross = cross(p1 - p0, p2 - p0);
+                Vec3 faceN = unit(rawCross);
                 if (length(faceN) < 1e-6)
                     faceN = {0, 1, 0};
                 for (const auto &c : tri) {
-                    Vec3 p = positions[c.v];
+                    Vec3 pt = positions[c.v];
                     Vec3 col = colors[c.v];
-                    Vec3 n = (c.vn >= 0 && std::size_t(c.vn) < normals.size()) ? normals[c.vn]
-                                                                               : faceN;
+                    const bool hasExplicitN = (c.vn >= 0 && std::size_t(c.vn) < normals.size());
+                    Vec3 n = hasExplicitN ? normals[c.vn] : faceN;
+                    std::size_t meshIdx = sb.mesh->size();
                     sb.mesh->push_back(
-                        {float(p.x), float(p.y), float(p.z), float(n.x), float(n.y), float(n.z),
+                        {float(pt.x), float(pt.y), float(pt.z), float(n.x), float(n.y), float(n.z),
                          float(col.x), float(col.y), float(col.z)});
+                    if (!hasExplicitN && smoothGroup != 0) {
+                        std::uint64_t key =
+                            (std::uint64_t(smoothGroup) << 32) | std::uint32_t(c.v);
+                        smoothNormalAccum[key] += rawCross;
+                        sb.smoothRefs.push_back({meshIdx, c.v, smoothGroup});
+                    }
                     if (c.vt >= 0 && std::size_t(c.vt) < texcoords.size()) {
                         sb.uvs->push_back(texcoords[c.vt][0]);
                         sb.uvs->push_back(texcoords[c.vt][1]);
@@ -351,6 +485,58 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
                         sb.uvs->push_back(0.f);
                         sb.uvs->push_back(0.f);
                     }
+                }
+            }
+            continue;
+        } else if (c0 == 's' && p + 1 < e && (p[1] == ' ' || p[1] == '\t')) {
+            std::string val = toLower(trim(std::string_view(p + 2, std::size_t(e - (p + 2)))));
+            if (val.empty() || val == "off" || val == "0")
+                smoothGroup = 0;
+            else {
+                int parsed = std::atoi(val.c_str());
+                smoothGroup = parsed > 0 ? std::uint32_t(parsed) : 1u;
+            }
+            continue;
+        } else if ((c0 == 'o' || c0 == 'g') && p + 1 < e && (p[1] == ' ' || p[1] == '\t')) {
+            std::string name = trim(std::string_view(p + 2, std::size_t(e - (p + 2))));
+            if (!name.empty()) {
+                currentObj = std::move(name);
+                activeBuilder = nullptr;
+            }
+            continue;
+        }
+
+        // Less frequent multi-char commands (mtllib, usemtl)
+        const char *cmdStart = p;
+        while (p < e && *p != ' ' && *p != '\t' && *p != '\r')
+            ++p;
+        std::string_view cmd(cmdStart, std::size_t(p - cmdStart));
+        if (cmd == "mtllib") {
+            std::string rest = trim(std::string_view(p, std::size_t(e - p)));
+            if (!rest.empty() && !baseDir.empty()) {
+                std::string loaded;
+                if (readFileText(baseDir / rest, loaded))
+                    parseMtlText(loaded, baseDir, materials, texMemo);
+            }
+        } else if (cmd == "usemtl") {
+            currentMat = trim(std::string_view(p, std::size_t(e - p)));
+            activeBuilder = nullptr;
+        }
+    }
+
+    // Apply accumulated smooth vertex normals for faces under active `s` smoothing groups.
+    if (!smoothNormalAccum.empty()) {
+        for (auto &[_, acc] : smoothNormalAccum)
+            acc = unit(acc, {0, 1, 0});
+        for (auto &sb : builders) {
+            for (const auto &ref : sb.smoothRefs) {
+                std::uint64_t key =
+                    (std::uint64_t(ref.smoothGroup) << 32) | std::uint32_t(ref.posIdx);
+                if (auto it = smoothNormalAccum.find(key); it != smoothNormalAccum.end()) {
+                    Vertex &v = (*sb.mesh)[ref.meshVertexIdx];
+                    v.nx = float(it->second.x);
+                    v.ny = float(it->second.y);
+                    v.nz = float(it->second.z);
                 }
             }
         }

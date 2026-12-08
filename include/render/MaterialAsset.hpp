@@ -7,6 +7,11 @@ namespace starta {
 /// Built-in seed-driven procedural surface patterns generated on CPU and cached on GPU.
 enum class ProceduralTexture { None, Stone, DirtRoad, Grass, CliffRock, Brick, Metal, Checker };
 
+/// Material transparency mode (Milestone 3).
+enum class AlphaMode { Opaque, Mask, Blend };
+/// Blending equation for AlphaMode::Blend surfaces.
+enum class BlendStyle { Alpha, Additive };
+
 /// CPU-side RGBA8 texture payload. Works identically for procedural textures or decoded image files.
 /// Color contract: albedo & emissive maps use srgb = true; normal, height, roughness & AO use false.
 struct TextureImage {
@@ -46,6 +51,12 @@ struct MaterialAsset {
     bool triplanar = false;          // Project texture in world space (avoids cliff stretching)
     bool planarReflection = false;   // Opt-in planar reflection surface (e.g. calm water)
     bool doubleSided = false;        // Disable back-face culling for thin/open surfaces
+
+    // Transparency & alpha-cutout controls (Milestone 3):
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    BlendStyle blendStyle = BlendStyle::Alpha;
+    float opacity = 1.f;             // Multiplies albedoMap.a for AlphaMode::Blend
+    float alphaCutoff = 0.5f;        // Discard threshold for AlphaMode::Mask (color + shadows)
 
     static std::shared_ptr<MaterialAsset> stone(Vec3 tint = {.78, .75, .70}) {
         auto m = std::make_shared<MaterialAsset>();
@@ -106,6 +117,30 @@ struct MaterialAsset {
         m->roughness = .08f;
         m->metallic = 0.f;
         m->planarReflection = true;
+        return m;
+    }
+    static std::shared_ptr<MaterialAsset> glass(Vec3 tint = {.65, .86, .96}, float opacity = .28f,
+                                                float roughness = .06f) {
+        auto m = std::make_shared<MaterialAsset>();
+        m->baseColor = tint;
+        m->roughness = roughness;
+        m->metallic = 0.f;
+        m->alphaMode = AlphaMode::Blend;
+        m->blendStyle = BlendStyle::Alpha;
+        m->opacity = opacity;
+        m->doubleSided = true;
+        return m;
+    }
+    static std::shared_ptr<MaterialAsset> hologram(Vec3 color = {.22, .85, 1.0},
+                                                   float emission = 3.2f, float opacity = .55f) {
+        auto m = std::make_shared<MaterialAsset>();
+        m->baseColor = color;
+        m->roughness = .15f;
+        m->emission = emission;
+        m->alphaMode = AlphaMode::Blend;
+        m->blendStyle = BlendStyle::Additive;
+        m->opacity = opacity;
+        m->doubleSided = true;
         return m;
     }
 };

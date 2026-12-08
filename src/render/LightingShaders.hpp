@@ -1,5 +1,6 @@
 #pragma once
 namespace starta::shaders {
+
 inline constexpr auto vertex = R"(#version 330 core
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -33,6 +34,9 @@ layout(std140) uniform FrameBlock {
     vec4 lampColInner[8];
     vec4 lampDirOuter[8];
     vec4 lightMeta;
+    vec4 heightFogParams;   // x = density, y = baseY, z = falloff, w = camWorldY
+    vec4 heightFogColorSun; // rgb = heightFogColor, w = sunInscatter
+    vec4 skyMeta;           // x = cloudCoverage, y = cloudSpeed, z = starIntensity, w = unused
 };
 
 layout(std140) uniform BoneBlock {
@@ -81,6 +85,7 @@ void main() {
         nrm = mat3(skinMat) * normal;
     }
 
+    fragUv = uv;
     vec3 rotated = c0 * pos.x + c1 * pos.y + c2 * pos.z;
     p = rotated + off;
     gl_ClipDistance[0] = dot(vec4(p, 1.), clipPlane);
@@ -118,12 +123,19 @@ void main() {
     localPos = pos * vec3(length(c0), length(c1), length(c2));
     worldTexPos = rotated + originMod;
     albedo = color;
-    fragUv = uv;
 })";
 
 inline constexpr auto depthFragment = R"(#version 330 core
-void main() {}
-)";
+in vec2 fragUv;
+uniform sampler2D albedoMap;
+uniform float uvScale, alphaCutoff;
+uniform int alphaTest;
+void main() {
+    if (alphaTest != 0) {
+        if (texture(albedoMap, fragUv * uvScale).a < alphaCutoff)
+            discard;
+    }
+})";
 
 inline constexpr auto fragment = R"(#version 330 core
 layout(std140) uniform FrameBlock {
@@ -146,6 +158,9 @@ layout(std140) uniform FrameBlock {
     vec4 lampColInner[8];
     vec4 lampDirOuter[8];
     vec4 lightMeta;
+    vec4 heightFogParams;
+    vec4 heightFogColorSun;
+    vec4 skyMeta;
 };
 
 in vec3 p, surfaceNormal, localNormal, localPos, worldTexPos, albedo, vTint, shadowClip0, shadowClip1;
@@ -157,9 +172,10 @@ uniform sampler2D albedoMap, roughnessMap, detailMap, planarTex;
 uniform sampler2D normalMap, heightMap, emissiveMap, aoMap;
 uniform samplerCube skyEnv, localEnv;
 uniform float roughness, metallic, uvScale, normalStrength, heightScale, aoStrength;
+uniform float opacity, alphaCutoff;
 uniform vec3 emissiveColor;
 uniform int pbrEnabled, terrainMode, useTriplanar, hasAlbedoMap, hasRoughnessMap, hasUv, planarWater;
-uniform int hasNormalMap, hasHeightMap, hasEmissiveMap, hasAoMap, packedMr;
+uniform int hasNormalMap, hasHeightMap, hasEmissiveMap, hasAoMap, packedMr, alphaMode;
 out vec4 pixel;
 
 const float PI = 3.14159265359;
@@ -171,13 +187,16 @@ vec3 toDisplay(vec3 c) {
     c = max(c, vec3(0.));
     return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
 }
-vec3 sampleTriplanar(sampler2D tex, vec3 pos, vec3 n, float scale) {
+vec4 sampleTriplanar4(sampler2D tex, vec3 pos, vec3 n, float scale) {
     vec3 w = pow(abs(n), vec3(4.));
     w /= max(w.x + w.y + w.z, 1e-4);
-    vec3 x = texture(tex, pos.zy * scale).rgb;
-    vec3 y = texture(tex, pos.xz * scale).rgb;
-    vec3 z = texture(tex, pos.xy * scale).rgb;
+    vec4 x = texture(tex, pos.zy * scale);
+    vec4 y = texture(tex, pos.xz * scale);
+    vec4 z = texture(tex, pos.xy * scale);
     return x * w.x + y * w.y + z * w.z;
+}
+vec3 sampleTriplanar(sampler2D tex, vec3 pos, vec3 n, float scale) {
+    return sampleTriplanar4(tex, pos, n, scale).rgb;
 }
 vec3 sampleTriplanarNormal(sampler2D tex, vec3 pos, vec3 n, float scale, float strength) {
     vec3 w = pow(abs(n), vec3(4.));
@@ -284,8 +303,32 @@ vec3 evalBrdf(vec3 baseColor, vec3 N, vec3 V, vec3 L, float r, float m) {
     vec3 kD = (1. - F) * (1. - m);
     return (kD * baseColor + spec) * NdotL;
 }
+vec3 applyAtmosphericFog(vec3 col, vec3 relPos, float d, float horizon, vec3 distFogCol,
+                         vec3 sunDir, vec3 sunlight) {
+    vec3 outCol = mix(col, distFogCol, smoothstep(.13 * horizon, horizon, max(d, 0.)));
+    float hDensity = heightFogParams.x;
+    if (hDensity > 1e-5) {
+        float baseY = heightFogParams.y;
+        float falloff = max(heightFogParams.z, 1e-3);
+        float camY = heightFogParams.w;
+        float rayLen = length(relPos);
+        float dy = relPos.y;
+        float y0 = camY - baseY;
+        float integral = abs(dy) > 1e-3
+            ? (exp(-clamp(falloff * y0, -10., 40.)) * (1. - exp(-clamp(falloff * dy, -40., 40.))) / (falloff * dy))
+            : exp(-clamp(falloff * y0, -10., 40.));
+        float hFog = clamp(1. - exp(-hDensity * rayLen * max(integral, 0.)), 0., .96);
+        vec3 viewDir = relPos / max(rayLen, 1e-4);
+        float sunAmt = pow(max(dot(viewDir, sunDir), 0.), 6.);
+        vec3 mistCol = heightFogColorSun.rgb + sunlight * (sunAmt * heightFogColorSun.w);
+        outCol = mix(outCol, mistCol, hFog);
+    }
+    return outCol;
+}
 void main() {
     vec3 n = normalize(surfaceNormal);
+    if (!gl_FrontFacing)
+        n = -n;
     vec3 V = normalize(-p);
     vec3 dx0 = dFdx(shadowClip0), dy0 = dFdy(shadowClip0);
     vec3 dx1 = dFdx(shadowClip1), dy1 = dFdy(shadowClip1);
@@ -309,6 +352,7 @@ void main() {
     float effRoughness = clamp(roughness, .04, 1.);
     float effMetallic = clamp(metallic, 0., 1.);
     float matAo = 1.;
+    float texAlpha = 1.;
     vec3 emissiveTerm = vec3(0.);
 
     if (terrainMode != 0) {
@@ -325,8 +369,11 @@ void main() {
                hasHeightMap != 0 || hasEmissiveMap != 0 || hasAoMap != 0) {
         if (useTriplanar != 0) {
             vec3 geomN = n;
-            if (hasAlbedoMap != 0)
-                baseLinear *= sampleTriplanar(albedoMap, worldTexPos, geomN, uvScale);
+            if (hasAlbedoMap != 0) {
+                vec4 aS = sampleTriplanar4(albedoMap, worldTexPos, geomN, uvScale);
+                baseLinear *= aS.rgb;
+                texAlpha = aS.a;
+            }
             if (hasRoughnessMap != 0) {
                 vec3 rm = sampleTriplanar(roughnessMap, worldTexPos, geomN, uvScale);
                 effRoughness = clamp(effRoughness * rm.r, .04, 1.);
@@ -353,8 +400,11 @@ void main() {
                 vec3 viewTs = normalize(vec3(dot(V, TBN[0]), dot(V, TBN[1]), dot(V, TBN[2])));
                 tc = parallaxUv(tc, viewTs, heightScale);
             }
-            if (hasAlbedoMap != 0)
-                baseLinear *= texture(albedoMap, tc).rgb;
+            if (hasAlbedoMap != 0) {
+                vec4 aS = texture(albedoMap, tc);
+                baseLinear *= aS.rgb;
+                texAlpha = aS.a;
+            }
             if (hasRoughnessMap != 0) {
                 vec4 rm = texture(roughnessMap, tc);
                 effRoughness = clamp(effRoughness * rm.r, .04, 1.);
@@ -373,9 +423,14 @@ void main() {
         }
     }
 
+    float effAlpha = clamp(texAlpha * opacity, 0., 1.);
+    if (alphaMode == 1 && effAlpha < alphaCutoff)
+        discard;
+
     vec3 fill = mix(groundFill, ambient, clamp(.5 + .5 * n.y, 0., 1.));
     float sunVis = visibility(shadowEnabled, cascadeCount, dx0, dy0, dx1, dy1);
     vec3 lit;
+    float outAlpha = 1.;
     if (pbrEnabled == 0) {
         float incidence = max(dot(n, sunDirection), 0.);
         vec3 lighting = fill * matAo + sunlight * (incidence * sunVis);
@@ -390,6 +445,7 @@ void main() {
             lighting += lampColInner[i].xyz * max(dot(n, L), 0.) * fade * fade * spot;
         }
         lit = baseLinear * (lighting + vEmission) + emissiveTerm;
+        outAlpha = alphaMode == 2 ? effAlpha : 1.;
     } else {
         float NdotV = max(dot(n, V), 1e-4);
         vec3 F0 = mix(vec3(.04), baseLinear, effMetallic);
@@ -414,6 +470,11 @@ void main() {
         float gloss = (1. - effRoughness) * (1. - effRoughness);
         vec3 envSpec = env * Fenv * envIntensity * mix(.12, 1., gloss) * matAo;
         lit = diffuseAmbient + direct + envSpec + baseLinear * vEmission + emissiveTerm;
+        if (alphaMode == 2) {
+            // Fresnel boosts grazing reflection opacity on clear glass while keeping straight-on clear.
+            float fresnelAlpha = max(Fenv.r, max(Fenv.g, Fenv.b)) * gloss * .85;
+            outAlpha = clamp(effAlpha + fresnelAlpha * (1. - effAlpha), 0., 1.);
+        }
 
         if (planarWater != 0) {
             vec2 screenUv = gl_FragCoord.xy * invViewport;
@@ -426,7 +487,327 @@ void main() {
         }
     }
 
-    vec3 outLinear = mix(lit, fogColor, smoothstep(.13 * horizon, horizon, max(depth, 0.)));
-    pixel = vec4(linearOutput != 0 ? outLinear : toDisplay(outLinear), 1.);
+    vec3 outLinear = applyAtmosphericFog(lit, p, depth, horizon, fogColor, sunDirection, sunlight);
+    pixel = vec4(linearOutput != 0 ? outLinear : toDisplay(outLinear), outAlpha);
 })";
+
+// ---------------------------------------------------------------------------
+// Dynamic Rayleigh/Mie Atmospheric Sky Shader (Clouds + Sunset + Stars + Moon)
+// ---------------------------------------------------------------------------
+inline constexpr auto skyVertex = R"(#version 330 core
+layout(location=0) in vec3 position;
+out vec2 uv;
+void main() {
+    uv = position.xy;
+    gl_Position = vec4(uv, 1., 1.);
+})";
+
+inline constexpr auto skyFragment = R"(#version 330 core
+in vec2 uv;
+out vec4 pixel;
+uniform vec3 forward, right, sunDirection, sunlight, horizonColor, zenithColor, heightFogColor;
+uniform float aspect, focal, timeSec, cloudCoverage, cloudSpeed, heightFogDensity;
+uniform int linearOutput, nightStars;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3. - 2. * f);
+    float a = hash21(i), b = hash21(i + vec2(1, 0));
+    float c = hash21(i + vec2(0, 1)), d = hash21(i + vec2(1, 1));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float cloudFbm(vec2 p) {
+    float s = 0., a = .5;
+    for (int i = 0; i < 4; ++i) {
+        s += a * vnoise(p);
+        p = p * 2.04 + vec2(13.1, 7.7);
+        a *= .5;
+    }
+    return s;
+}
+void main() {
+    vec3 ray = normalize(forward + right * uv.x * aspect / focal + cross(right, forward) * uv.y / focal);
+    float elev = clamp(ray.y, 0., 1.);
+    vec3 sky = mix(horizonColor, zenithColor, pow(smoothstep(0., .82, elev), .82));
+
+    // Warm Mie sunset/horizon scattering when sun is low
+    float sunsetBand = exp(-pow((sunDirection.y - .08) / .18, 2.)) * (1. - smoothstep(0., .42, elev));
+    float alignment = max(dot(ray, sunDirection), 0.);
+    vec3 sunsetGlow = vec3(1.0, .42, .12) * sunsetBand * (.08 + .22 * pow(alignment, 4.));
+    float disc = smoothstep(.99991, .99997, alignment);
+    vec3 linear = sky + sunsetGlow * clamp(length(sunlight) * .55, 0., 1.) +
+                  sunlight * (.15 * pow(alignment, 60.) + 2. * disc);
+
+    // Optional scrolling sky-dome clouds
+    if (cloudCoverage > .005 && ray.y > .02) {
+        vec2 cloudUv = ray.xz / (ray.y + .18) * 1.15 + vec2(timeSec * cloudSpeed, timeSec * cloudSpeed * .35);
+        float c = cloudFbm(cloudUv);
+        float density = smoothstep(1. - cloudCoverage, 1. - cloudCoverage * .25 + .12, c);
+        density *= smoothstep(.02, .22, ray.y);
+        float sunLit = .55 + .45 * pow(alignment, 4.);
+        vec3 cloudCol = mix(horizonColor * 1.15, vec3(1.0, .96, .90) * max(length(sunlight) * .8, .25),
+                            sunLit * .65) + sunsetGlow * .8;
+        linear = mix(linear, cloudCol, clamp(density * .82, 0., .85));
+    }
+
+    // Optional twilight/night starfield & moon opposite the sun
+    if (nightStars != 0 && ray.y > 0.) {
+        float nightVis = 1. - smoothstep(-.08, .12, sunDirection.y);
+        if (nightVis > .01) {
+            vec2 starUv = ray.xz / (ray.y + .35) * 95.;
+            vec2 cell = floor(starUv);
+            vec2 local = fract(starUv) - .5;
+            float h = hash21(cell);
+            if (h > .965) {
+                float d = length(local);
+                float twinkle = .72 + .28 * sin(timeSec * (2.5 + h * 9.) + h * 100.);
+                float star = smoothstep(.18, .02, d) * ((h - .965) / .035) * twinkle;
+                linear += vec3(.85, .92, 1.0) * (star * nightVis * 1.6 * smoothstep(0., .25, ray.y));
+            }
+            vec3 moonDir = normalize(-sunDirection + vec3(.12, .08, 0.));
+            float mAlign = max(dot(ray, moonDir), 0.);
+            float moonDisc = smoothstep(.9993, .99965, mAlign);
+            float moonHalo = pow(mAlign, 45.) * .16;
+            linear += vec3(.72, .82, 1.0) * ((moonDisc * 1.2 + moonHalo) * nightVis);
+        }
+    }
+
+    // Seamless blend into exponential height fog along the horizon
+    if (heightFogDensity > 1e-5) {
+        float horizFog = 1. - smoothstep(-.02, .16, ray.y);
+        float sunAmt = pow(alignment, 6.);
+        vec3 mistCol = heightFogColor + sunlight * (sunAmt * .35);
+        linear = mix(linear, mistCol, horizFog * clamp(heightFogDensity * 38., 0., .92));
+    }
+
+    if (linearOutput != 0) {
+        pixel = vec4(linear, 1.);
+        return;
+    }
+    pixel = vec4(mix(12.92 * linear, 1.055 * pow(max(linear, vec3(0.)), vec3(1. / 2.4)) - .055,
+                     step(vec3(.0031308), linear)), 1.);
+})";
+
+// ---------------------------------------------------------------------------
+// GPU-Instanced HDR Particle Billboard Shader (Camera-facing & Velocity-Stretched)
+// ---------------------------------------------------------------------------
+inline constexpr auto particleVertex = R"(#version 330 core
+layout(location=0) in vec2 corner;        // [-0.5, +0.5] quad corner
+layout(location=1) in vec4 pPosSize;      // xyz = camera-rel world pos, w = size
+layout(location=2) in vec4 pColorAlpha;   // rgb = linear HDR color, a = alpha
+layout(location=3) in vec4 pVelRot;       // xyz = velocity (if stretch > 0), w = rot or -stretch
+
+layout(std140) uniform FrameBlock {
+    vec4 forwardAspect;
+    vec4 rightFocal;
+    vec4 projParams;
+    vec4 sunDirTime;
+    vec4 sunlightHorizon;
+    vec4 ambientEnv;
+    vec4 groundFillFlags;
+    vec4 fogShadowFlags;
+    vec4 clipPlane;
+    vec4 lightX0SnapX;
+    vec4 lightY0SnapY;
+    vec4 lightZ0SnapZ;
+    vec4 lightX1SnapX;
+    vec4 lightY1SnapY;
+    vec4 lightZ1SnapZ;
+    vec4 lampPosRange[8];
+    vec4 lampColInner[8];
+    vec4 lampDirOuter[8];
+    vec4 lightMeta;
+    vec4 heightFogParams;
+    vec4 heightFogColorSun;
+    vec4 skyMeta;
+};
+
+out vec2 vUv;
+out vec4 vColor;
+out vec3 vRelPos;
+out float vDepth;
+
+void main() {
+    vec3 fwd = forwardAspect.xyz;
+    float aspect = forwardAspect.w;
+    vec3 rgt = rightFocal.xyz;
+    float focal = rightFocal.w;
+    vec3 up = cross(rgt, fwd);
+
+    float sz = pPosSize.w;
+    vec3 axisX, axisY;
+    if (pVelRot.w < -1e-4) {
+        // Velocity-stretched billboard: align axisY along velocity projected onto view plane
+        float stretch = -pVelRot.w;
+        vec3 vProj = pVelRot.xyz - fwd * dot(pVelRot.xyz, fwd);
+        float vLen = length(vProj);
+        vec3 dir = vLen > 1e-3 ? (vProj / vLen) : up;
+        vec3 side = normalize(cross(dir, fwd));
+        axisX = side * sz;
+        axisY = dir * max(sz, sz + vLen * stretch);
+    } else {
+        float c = cos(pVelRot.w), s = sin(pVelRot.w);
+        axisX = (rgt * c + up * s) * sz;
+        axisY = (-rgt * s + up * c) * sz;
+    }
+
+    vec3 rel = pPosSize.xyz + axisX * corner.x + axisY * corner.y;
+    vRelPos = rel;
+    vDepth = dot(rel, fwd);
+    gl_Position = vec4(dot(rel, rgt) * focal / aspect, dot(rel, up) * focal,
+                       projParams.x * vDepth + projParams.y, vDepth);
+    vUv = corner + 0.5;
+    vColor = pColorAlpha;
+})";
+
+inline constexpr auto particleFragment = R"(#version 330 core
+layout(std140) uniform FrameBlock {
+    vec4 forwardAspect;
+    vec4 rightFocal;
+    vec4 projParams;
+    vec4 sunDirTime;
+    vec4 sunlightHorizon;
+    vec4 ambientEnv;
+    vec4 groundFillFlags;
+    vec4 fogShadowFlags;
+    vec4 clipPlane;
+    vec4 lightX0SnapX;
+    vec4 lightY0SnapY;
+    vec4 lightZ0SnapZ;
+    vec4 lightX1SnapX;
+    vec4 lightY1SnapY;
+    vec4 lightZ1SnapZ;
+    vec4 lampPosRange[8];
+    vec4 lampColInner[8];
+    vec4 lampDirOuter[8];
+    vec4 lightMeta;
+    vec4 heightFogParams;
+    vec4 heightFogColorSun;
+    vec4 skyMeta;
+};
+
+in vec2 vUv;
+in vec4 vColor;
+in vec3 vRelPos;
+in float vDepth;
+uniform sampler2D spriteTex;
+uniform int isAdditive;
+out vec4 pixel;
+
+vec3 toDisplay(vec3 c) {
+    c = max(c, vec3(0.));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
+}
+void main() {
+    vec4 tex = texture(spriteTex, vUv);
+    float a = tex.a * vColor.a;
+    if (a < .004)
+        discard;
+    vec3 col = tex.rgb * vColor.rgb;
+    float horizon = sunlightHorizon.w;
+    float distFade = smoothstep(.13 * horizon, horizon, max(vDepth, 0.));
+    if (isAdditive != 0) {
+        col *= (1. - distFade);
+    } else {
+        col = mix(col, fogShadowFlags.xyz, distFade);
+    }
+    int linearOut = int(groundFillFlags.w + .5);
+    pixel = vec4(linearOut != 0 ? col : toDisplay(col), a);
+})";
+
+// ---------------------------------------------------------------------------
+// 3D Ribbon Trail Shader (Reuses standard 9-float Vertex layout via GpuMesh)
+// ---------------------------------------------------------------------------
+inline constexpr auto trailVertex = R"(#version 330 core
+layout(location=0) in vec3 relPos;     // Camera-relative position
+layout(location=1) in vec3 alphaUv;    // x = alpha, y = u (along trail), z = v (across width)
+layout(location=2) in vec3 hdrColor;   // Linear HDR color
+
+layout(std140) uniform FrameBlock {
+    vec4 forwardAspect;
+    vec4 rightFocal;
+    vec4 projParams;
+    vec4 sunDirTime;
+    vec4 sunlightHorizon;
+    vec4 ambientEnv;
+    vec4 groundFillFlags;
+    vec4 fogShadowFlags;
+    vec4 clipPlane;
+    vec4 lightX0SnapX;
+    vec4 lightY0SnapY;
+    vec4 lightZ0SnapZ;
+    vec4 lightX1SnapX;
+    vec4 lightY1SnapY;
+    vec4 lightZ1SnapZ;
+    vec4 lampPosRange[8];
+    vec4 lampColInner[8];
+    vec4 lampDirOuter[8];
+    vec4 lightMeta;
+    vec4 heightFogParams;
+    vec4 heightFogColorSun;
+    vec4 skyMeta;
+};
+
+out vec3 vColor;
+out vec3 vAlphaUv;
+void main() {
+    vec3 fwd = forwardAspect.xyz;
+    float aspect = forwardAspect.w;
+    vec3 rgt = rightFocal.xyz;
+    float focal = rightFocal.w;
+    float d = dot(relPos, fwd);
+    gl_Position = vec4(dot(relPos, rgt) * focal / aspect, dot(relPos, cross(rgt, fwd)) * focal,
+                       projParams.x * d + projParams.y, d);
+    vColor = hdrColor;
+    vAlphaUv = alphaUv;
+})";
+
+inline constexpr auto trailFragment = R"(#version 330 core
+layout(std140) uniform FrameBlock {
+    vec4 forwardAspect;
+    vec4 rightFocal;
+    vec4 projParams;
+    vec4 sunDirTime;
+    vec4 sunlightHorizon;
+    vec4 ambientEnv;
+    vec4 groundFillFlags;
+    vec4 fogShadowFlags;
+    vec4 clipPlane;
+    vec4 lightX0SnapX;
+    vec4 lightY0SnapY;
+    vec4 lightZ0SnapZ;
+    vec4 lightX1SnapX;
+    vec4 lightY1SnapY;
+    vec4 lightZ1SnapZ;
+    vec4 lampPosRange[8];
+    vec4 lampColInner[8];
+    vec4 lampDirOuter[8];
+    vec4 lightMeta;
+    vec4 heightFogParams;
+    vec4 heightFogColorSun;
+    vec4 skyMeta;
+};
+
+in vec3 vColor;
+in vec3 vAlphaUv;
+out vec4 pixel;
+vec3 toDisplay(vec3 c) {
+    c = max(c, vec3(0.));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
+}
+void main() {
+    float edge = smoothstep(0., .28, vAlphaUv.z) * smoothstep(1., .72, vAlphaUv.z);
+    float a = vAlphaUv.x * edge;
+    if (a < .004)
+        discard;
+    int linearOut = int(groundFillFlags.w + .5);
+    pixel = vec4(linearOut != 0 ? vColor : toDisplay(vColor), a);
+})";
+
 } // namespace starta::shaders

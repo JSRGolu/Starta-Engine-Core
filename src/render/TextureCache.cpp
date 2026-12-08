@@ -148,6 +148,8 @@ TextureCache::~TextureCache() {
         glDeleteTextures(1, &id);
     for (auto &[_, id] : proceduralHeight)
         glDeleteTextures(1, &id);
+    for (auto &[_, id] : particleSprites)
+        glDeleteTextures(1, &id);
     for (auto &[_, id] : custom)
         glDeleteTextures(1, &id);
     if (white)
@@ -157,7 +159,7 @@ TextureCache::~TextureCache() {
     if (black)
         glDeleteTextures(1, &black);
 }
-GLuint TextureCache::upload(const TextureImage &img) {
+GLuint TextureCache::upload(const TextureImage &img, bool clampEdges) {
     GLint bound = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
     GLuint id = 0;
@@ -169,8 +171,9 @@ GLuint TextureCache::upload(const TextureImage &img) {
     gl.GenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    GLint wrap = clampEdges ? GLint(ClampToEdge) : GL_REPEAT;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
     if (maxAnisotropy > 1.f)
         glTexParameterf(GL_TEXTURE_2D, TextureMaxAnisotropyExt, maxAnisotropy);
     glBindTexture(GL_TEXTURE_2D, GLuint(bound));
@@ -359,6 +362,59 @@ GLuint TextureCache::getHeight(ProceduralTexture kind, std::uint64_t seed) {
         return it->second;
     auto id = upload(generateHeight(kind, seed, 256));
     proceduralHeight.emplace(key, id);
+    return id;
+}
+TextureImage TextureCache::generateParticleSprite(ParticleSprite kind, unsigned size) {
+    TextureImage img;
+    img.width = img.height = std::max(16u, size);
+    img.srgb = false;
+    img.pixels.resize(std::size_t(img.width) * img.height * 4);
+    const double inv = 1.0 / double(img.width);
+    for (unsigned y = 0; y < img.height; ++y) {
+        for (unsigned x = 0; x < img.width; ++x) {
+            double u = (x + .5) * inv, v = (y + .5) * inv;
+            double dx = u * 2. - 1., dy = v * 2. - 1.;
+            double r = std::sqrt(dx * dx + dy * dy);
+            double a = 0., shade = 1.;
+            switch (kind) {
+            case ParticleSprite::SoftGlow: {
+                double edge = 1. - smooth(.72, 1.0, r);
+                a = std::exp(-r * r * 3.8) * edge;
+                break;
+            }
+            case ParticleSprite::SmokePuff: {
+                double n = tileFbm(u, v, 4, 4, 31337ull);
+                double edge = 1. - smooth(.25, .96, r + (n - .5) * .35);
+                a = std::clamp(edge * edge * (.75 + .45 * n), 0., 1.);
+                shade = .78 + .22 * n;
+                break;
+            }
+            case ParticleSprite::Spark: {
+                double sx = dx * 3.4, sy = dy * 1.15;
+                double d2 = sx * sx + sy * sy;
+                double edge = 1. - smooth(.75, 1.0, r);
+                a = std::exp(-d2 * 2.8) * edge;
+                break;
+            }
+            case ParticleSprite::Ring: {
+                double band = std::abs(r - .72);
+                a = (1. - smooth(.02, .22, band)) * (1. - smooth(.88, 1.0, r));
+                break;
+            }
+            }
+            auto idx = (std::size_t(y) * img.width + x) * 4;
+            std::uint8_t c = toByte(shade);
+            img.pixels[idx] = img.pixels[idx + 1] = img.pixels[idx + 2] = c;
+            img.pixels[idx + 3] = toByte(a);
+        }
+    }
+    return img;
+}
+GLuint TextureCache::getParticleSprite(ParticleSprite kind) {
+    if (auto it = particleSprites.find(kind); it != particleSprites.end())
+        return it->second;
+    auto id = upload(generateParticleSprite(kind, 64), true);
+    particleSprites.emplace(kind, id);
     return id;
 }
 GLuint TextureCache::get(const TextureImagePtr &image) {

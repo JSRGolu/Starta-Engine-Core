@@ -11,6 +11,7 @@
 #include "render/TextureCache.hpp"
 #include "scene/AnimationPlayer.hpp"
 #include "scene/SceneManager.hpp"
+#include "scene/TimeOfDay.hpp"
 #include <SFML/Window/Window.hpp>
 #include <cmath>
 #include <iostream>
@@ -972,6 +973,255 @@ f 1/1/1 2/2/1 3/3/1 4/4/1
                  "Normal Map, Parallax Height Map, Emissive Map + bloom, GPU skinning + skinned "
                  "shadows\n";
 }
+void milestone3Checks(GlFunctions &gl) {
+    // 1. Alpha-cutout color + perforated shadow casting readback.
+    {
+        // Horizontal quad with UVs: left half (u < 0.5) opaque white, right half (u >= 0.5) alpha=0.
+        const char *horizQuad = R"(
+v -2 0 -2
+v  2 0 -2
+v  2 0  2
+v -2 0  2
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 1 0
+f 1/1/1 4/4/1 3/3/1 2/2/1
+)";
+        auto qModel = ModelLoader::loadObjMemory(horizQuad);
+        auto maskImg = std::make_shared<TextureImage>();
+        maskImg->width = maskImg->height = 32;
+        maskImg->srgb = true;
+        maskImg->pixels.resize(32 * 32 * 4);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                auto *p = &maskImg->pixels[(size_t(y) * 32 + size_t(x)) * 4];
+                p[0] = 20;
+                p[1] = 235;
+                p[2] = 40;
+                p[3] = x < 16 ? 255 : 0; // Left half opaque green, right half fully cut out!
+            }
+        }
+        auto maskMat = std::make_shared<MaterialAsset>();
+        maskMat->customAlbedo = maskImg;
+        maskMat->alphaMode = AlphaMode::Mask;
+        maskMat->alphaCutoff = 0.5f;
+        maskMat->doubleSided = true;
+
+        struct CutoutScene : Scene {
+            void build() override {}
+        } cs;
+        cs.rig.camera.position = {0, 9, 0};
+        cs.rig.camera.yaw = 0;
+        cs.rig.camera.pitch = -pi / 2;
+        // Sun tilted along +Z so shadows project toward -Z cleanly off the quad!
+        cs.lighting.sunDirection = unit({0.0, 1.0, 0.85});
+        cs.lighting.sunIntensity = 1.4f;
+        cs.lighting.ambient = {.05, .05, .05};
+        cs.lighting.groundFill = {.05, .05, .05};
+        cs.lighting.shadows = true;
+        cs.lighting.shadowCascades = 1;
+        cs.lighting.shadowResolution = 512;
+        cs.lighting.shadowRange = 14.f;
+
+        auto &floor = cs.spawn("Floor", {0, 0, 0});
+        floor.transform.scale = {14, 1, 14};
+        floor.mesh = MeshComponent{PrimitiveFactory::createPlane()};
+
+        auto &screen = cs.spawn("MaskedCanopy", {0, 2.0, 1.5});
+        screen.mesh = MeshComponent{qModel.value->subMeshes[0].mesh};
+        screen.mesh->uvs = qModel.value->subMeshes[0].uvs;
+        screen.mesh->material = maskMat;
+
+        Renderer renderer(gl);
+        FrameSize fs = FrameSize::make({160, 160}, {160, 160}, 1.f);
+        renderer.render(cs.rig.camera, {}, fs, 3, false, &cs);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        auto px = [](int x, int y) {
+            std::array<GLubyte, 4> c{};
+            glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c.data());
+            return c;
+        };
+        // Canopy spans z in [-0.5, 3.5]: left half (x=-1, z=1.5 -> px ~62, 54) is opaque green;
+        // right half (x=+1, z=1.5 -> px ~98, 54) is cut out showing white sunlit floor!
+        auto leftCanopy = px(62, 54), rightHole = px(98, 54);
+        if (leftCanopy[1] < leftCanopy[0] + 60 || std::abs(int(rightHole[0]) - int(rightHole[1])) > 20)
+            throw std::runtime_error("M3 Alpha-Cutout mask failed in color pass");
+        // Shadow projects toward -Z by 2.0 * 0.85 = 1.7m -> lands around z = -1.7 (px y~108):
+        // left shadow (x=-1 -> px 62, 108) must be dark, right shadow (x=+1 -> px 98, 108) must be sunlit!
+        auto shadLeft = px(62, 108), shadRight = px(98, 108);
+        if (shadLeft[0] + 45 >= shadRight[0])
+            throw std::runtime_error("M3 Alpha-Cutout failed to cast perforated shadow");
+    }
+
+    // 2. Back-to-front sorted translucent stained glass blending check.
+    {
+        struct GlassScene : Scene {
+            void build() override {}
+        } gs;
+        gs.rig.camera.position = {0, 0, 4};
+        gs.rig.camera.yaw = gs.rig.camera.pitch = 0;
+        gs.lighting.sunIntensity = 1.0f;
+        gs.lighting.ambient = {.3, .3, .3};
+        gs.lighting.shadows = false;
+
+        auto &backWall = gs.spawn("RedWall", {0, 0, -2});
+        backWall.transform.scale = {3, 3, .2};
+        backWall.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, .05, .05}, 1.8f};
+
+        auto &pane = gs.spawn("BlueGlass", {0, 0, 0.5});
+        pane.transform.scale = {2, 2, .05};
+        pane.mesh = MeshComponent{PrimitiveFactory::createCube()};
+        auto gMat = MaterialAsset::glass({.08, .22, 1.0}, 0.52f, 0.12f);
+        gMat->emission = 1.4f;
+        pane.mesh->material = gMat;
+
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        rt.resize(fs.scene, 1, true);
+        rt.bind();
+        renderer.render(gs.rig.camera, {}, fs, 3, false, &gs);
+        present.run(rt, 0, fs, gs.rig.projection, gs.lighting.post, false);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        std::array<GLubyte, 4> mid{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mid.data());
+        // Center pixel must contain BOTH strong red from behind AND strong blue from glass in front!
+        if (mid[0] < 90 || mid[2] < 90)
+            throw std::runtime_error("M3 Translucent glass failed to alpha-blend over opaque wall");
+    }
+
+    // 3. GPU-Instanced 2,000 HDR Particles in 1 draw call + Bloom halo + Ribbon Trail check.
+    {
+        struct FxScene : Scene {
+            void build() override {}
+        } fx;
+        fx.rig.camera.position = {0, 0, 5};
+        fx.rig.camera.yaw = fx.rig.camera.pitch = 0;
+        fx.lighting.sunIntensity = 0;
+        fx.lighting.ambient = fx.lighting.groundFill = fx.lighting.horizonColor =
+            fx.lighting.zenithColor = {0, 0, 0};
+        fx.lighting.shadows = false;
+
+        auto &emitter = fx.spawn("BigBurst", {0, 0, 0});
+        auto em = ParticleEmitterComponent::fire(1.0f);
+        em.rate = 0.f;
+        em.maxParticles = 2000;
+        em.shape = EmitterShape::Point;
+        em.speedMin = 0.01f;
+        em.speedMax = 0.05f;
+        em.sizeStart = 0.35f;
+        em.emissionStart = 4.5f;
+        em.emitBurst(2000);
+        emitter.particles = em;
+        fx.tick(0.05, {});
+
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        FrameStats stats(gl);
+        renderer.stats = &stats;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fs = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        rt.resize(fs.scene, 1, true);
+
+        stats.beginFrame();
+        rt.bind();
+        renderer.render(fx.rig.camera, {}, fs, 3, false, &fx);
+        fx.lighting.post.bloom = true;
+        fx.lighting.post.bloomThreshold = 1.0f;
+        fx.lighting.post.bloomIntensity = 0.6f;
+        present.run(rt, 0, fs, fx.rig.projection, fx.lighting.post, false);
+        stats.endFrame(1.0);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        std::array<GLubyte, 4> center{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, center.data());
+        if (stats.instancedBatches != 1 || stats.renderedInstances != 2000)
+            throw std::runtime_error("M3 2,000 additive particles did not batch into 1 instanced draw");
+        if (center[0] < 180)
+            throw std::runtime_error("M3 HDR particle burst not visible at center");
+
+        // Ribbon trail readback
+        emitter.particles.reset();
+        auto &comet = fx.spawn("TrailComet", {-2, 0, 0});
+        comet.trail.emplace();
+        comet.trail->widthStart = 0.55f;
+        comet.trail->widthEnd = 0.55f;
+        comet.trail->colorStart = {0.1, 0.95, 1.0};
+        comet.trail->colorEnd = {0.1, 0.95, 1.0};
+        comet.trail->emission = 4.0f;
+        for (int i = 0; i <= 16; ++i) {
+            comet.transform.position.x = -2.0 + i * 0.25;
+            fx.tick(0.015, {});
+        }
+        rt.bind();
+        renderer.render(fx.rig.camera, {}, fs, 3, false, &fx);
+        present.run(rt, 0, fs, fx.rig.projection, fx.lighting.post, false);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        std::array<GLubyte, 4> trPx{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, trPx.data());
+        if (trPx[1] < 140 || trPx[2] < 140)
+            throw std::runtime_error("M3 3D Ribbon Trail failed to render across center");
+    }
+
+    // 4. Analytic Exponential Height Fog & Dynamic Night/Cloud Sky readback.
+    {
+        struct FogScene : Scene {
+            void build() override {}
+        } fsScene;
+        fsScene.rig.camera.position = {0, 3.0, 0};
+        fsScene.rig.camera.yaw = 0;
+        fsScene.rig.camera.pitch = 0.15;
+        fsScene.lighting.shadows = false;
+        fsScene.lighting.sunIntensity = 0.0f;
+        fsScene.lighting.ambient = {0, 0, 0};
+        fsScene.lighting.heightFogDensity = 0.18f;
+        fsScene.lighting.heightFogBase = 0.0f;
+        fsScene.lighting.heightFogFalloff = 0.45f;
+        fsScene.lighting.heightFogColor = {0.05, 0.15, 0.95}; // Vivid blue valley mist
+        fsScene.lighting.cloudCoverage = 0.45f;
+        fsScene.lighting.nightStars = true;
+        TimeOfDay::apply(fsScene.lighting, 23.0);
+        fsScene.lighting.heightFogColor = {0.05, 0.15, 0.95};
+        fsScene.lighting.heightFogDensity = 0.22f;
+
+        auto &lowWall = fsScene.spawn("ValleyWall", {0, 0.5, -18});
+        lowWall.transform.scale = {4, 2.5, 0.5};
+        lowWall.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 1, 1}, 1.5f};
+
+        auto &highWall = fsScene.spawn("PeakWall", {0, 12.0, -18});
+        highWall.transform.scale = {4, 2.5, 0.5};
+        highWall.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 1, 1}, 1.5f};
+
+        Renderer renderer(gl);
+        renderer.linearOutput = true;
+        RenderTarget rt(gl);
+        PresentPass present(gl);
+        FrameSize fsz = FrameSize::make({128, 128}, {128, 128}, 1.f);
+        rt.resize(fsz.scene, 1, true);
+        rt.bind();
+        renderer.render(fsScene.rig.camera, {}, fsz, 5, false, &fsScene);
+        present.run(rt, 0, fsz, fsScene.rig.projection, fsScene.lighting.post, false);
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        std::array<GLubyte, 4> lowPx{}, highPx{};
+        glReadPixels(64, 42, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, lowPx.data());
+        glReadPixels(64, 102, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, highPx.data());
+        // Low valley wall should be tinted strongly blue by height fog; high wall stays neutral white!
+        int lowBlueBias = int(lowPx[2]) - int(lowPx[0]);
+        int highBlueBias = int(highPx[2]) - int(highPx[0]);
+        if (lowBlueBias < highBlueBias + 25)
+            throw std::runtime_error("M3 Analytic Height Fog failed to mist low valley stronger than peak");
+    }
+
+    if (glGetError() != GL_NO_ERROR)
+        throw std::runtime_error("OpenGL error during v0.3 Milestone 3 checks");
+    std::cout << "PASS v0.3 Milestone 3 checks: Alpha-Cutout + perforated shadows, sorted "
+                 "translucent glass, 2,000 instanced HDR particles + bloom, 3D ribbon trail, "
+                 "analytic height fog & dynamic sky\n";
+}
 void lightingChecks(GlFunctions &gl) {
     struct Stage : Scene {void build() override {}} stage;
     Renderer renderer(gl);
@@ -1068,6 +1318,7 @@ int main() {
         advancedGraphicsChecks(gl);
         milestone1Checks(gl);
         milestone2Checks(gl);
+        milestone3Checks(gl);
         WorldState world;
         TemporalEngine time;
         {

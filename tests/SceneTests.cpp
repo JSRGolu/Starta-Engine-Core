@@ -8,6 +8,7 @@
 #include "scene/AnimationPlayer.hpp"
 #include "scene/Animator.hpp"
 #include "scene/SceneManager.hpp"
+#include "scene/TimeOfDay.hpp"
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -592,6 +593,74 @@ Ke 0.4 0.2 0.0
     std::error_code ec;
     std::filesystem::remove(tmpObj, ec);
 }
+
+void milestone3TransparencyParticlesAtmosphere() {
+    // 1. OBJ .mtl d/Tr transparency parsing
+    const char *glassObj = "usemtl Glass\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    const char *glassMtl = "newmtl Glass\nKd 0.4 0.7 1.0\nd 0.35\n";
+    auto objRes = ModelLoader::loadObjMemory(glassObj, glassMtl);
+    check(objRes.ok() && objRes.value->subMeshes[0].material &&
+              objRes.value->subMeshes[0].material->alphaMode == AlphaMode::Blend &&
+              std::abs(objRes.value->subMeshes[0].material->opacity - 0.35f) < 1e-4f,
+          "ObjLoader parses MTL d opacity into AlphaMode::Blend");
+
+    // 2. Deterministic ParticleEmitterComponent (burst, floor bounce, expiration, repeatability)
+    Blank sA, sB;
+    auto makeEmitter = [](Scene &sc) -> Entity & {
+        auto &e = sc.spawn("Sparks", {0, 1.5, 0});
+        auto em = ParticleEmitterComponent::sparks(64);
+        em.rate = 0.f;
+        em.seed = 777;
+        em.bounceFloor = true;
+        em.floorY = 0.0;
+        em.emitBurst(32);
+        e.particles = em;
+        return e;
+    };
+    auto &eA = makeEmitter(sA);
+    auto &eB = makeEmitter(sB);
+    for (int i = 0; i < 35; ++i) {
+        sA.tick(1. / 60., {});
+        sB.tick(1. / 60., {});
+    }
+    check(!eA.particles->live.empty() && eA.particles->live.size() == eB.particles->live.size(),
+          "ParticleEmitterComponent bursts and simulates deterministically");
+    for (size_t i = 0; i < eA.particles->live.size(); ++i) {
+        check(length(eA.particles->live[i].position - eB.particles->live[i].position) < 1e-9,
+              "Particle simulation bit-exact across identical seeds");
+        check(eA.particles->live[i].position.y >= -1e-6,
+              "Particle floor bounce prevents falling below floorY");
+    }
+    for (int i = 0; i < 120; ++i)
+        sA.tick(1. / 60., {});
+    check(eA.particles->live.empty(), "Burst particles expire cleanly after lifetimeMax");
+
+    // 3. TrailComponent sampling and age expiration
+    Blank trailStage;
+    auto &comet = trailStage.spawn("Comet", {0, 1, 0});
+    comet.trail.emplace();
+    comet.trail->lifetime = 0.4f;
+    comet.trail->minVertexDistance = 0.2f;
+    for (int i = 0; i < 12; ++i) {
+        comet.transform.position.x = i * 0.25;
+        trailStage.tick(0.02, {});
+    }
+    check(comet.trail->points.size() >= 8, "TrailComponent records ribbon points as entity moves");
+    comet.trail->emitting = false;
+    for (int i = 0; i < 30; ++i)
+        trailStage.tick(0.02, {});
+    check(comet.trail->points.empty(), "TrailComponent expires points cleanly when stopped");
+
+    // 4. TimeOfDay 24-hour atmosphere curve
+    SceneLighting noon{}, sunset{}, midnight{};
+    TimeOfDay::apply(noon, 12.0);
+    TimeOfDay::apply(sunset, 18.1);
+    TimeOfDay::apply(midnight, 0.0);
+    check(noon.sunDirection.y > 0.85 && noon.sunIntensity > 0.9f, "TimeOfDay noon high bright sun");
+    check(sunset.horizonColor.x > sunset.horizonColor.z * 1.5, "TimeOfDay sunset warm horizon");
+    check(midnight.sunDirection.y < -0.5 && midnight.sunIntensity < 0.05f && midnight.nightStars,
+          "TimeOfDay midnight dark sun and starfield enabled");
+}
 } // namespace
 int main() {
     try {
@@ -599,8 +668,9 @@ int main() {
         rayTests();
         streamedScene();
         milestone2AssetsAndAnimation();
+        milestone3TransparencyParticlesAtmosphere();
         std::cout << "PASS scene lifecycle, contacts, camera, raycasts, stream disposal, "
-                     "and v0.3 M2 asset loaders/skinning\n";
+                     "v0.3 M2 asset loaders/skinning, and v0.3 M3 transparency/particles/trails/ToD\n";
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';
         return 1;
