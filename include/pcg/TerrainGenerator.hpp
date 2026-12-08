@@ -9,6 +9,7 @@ class TerrainGenerator {
 
   public:
     explicit TerrainGenerator(const Seeds &);
+    double heightAt(double worldX, double worldZ) const;
     void generate(Chunk &) const;
 };
 } // namespace starta

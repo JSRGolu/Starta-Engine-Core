@@ -8,12 +8,13 @@ constexpr auto skyVS = R"(#version 330 core
 layout(location=0) in vec3 position;out vec2 uv;
 void main(){uv=position.xy;gl_Position=vec4(uv,1.,1.);})";
 constexpr auto skyFS = R"(#version 330 core
-in vec2 uv;out vec4 pixel;uniform vec3 forward,right,sunDirection,sunlight;uniform float aspect;
+in vec2 uv;out vec4 pixel;uniform vec3 forward,right,sunDirection,sunlight,horizonColor,zenithColor;uniform float aspect;
 void main(){vec3 ray=normalize(forward+right*uv.x*aspect/1.57+cross(right,forward)*uv.y/1.57);
-vec3 sky=mix(vec3(.69,.77,.75),vec3(.32,.55,.67),smoothstep(0.,.78,ray.y));
+vec3 sky=mix(horizonColor,zenithColor,smoothstep(0.,.78,ray.y));
 float alignment=max(dot(ray,sunDirection),0.);
 float disc=smoothstep(.99991,.99997,alignment);
-pixel=vec4(sky+sunlight*(.24*pow(alignment,60.)+1.5*disc),1.);})";
+vec3 linear=sky+sunlight*(.15*pow(alignment,60.)+2.*disc);
+pixel=vec4(mix(12.92*linear,1.055*pow(linear,vec3(1./2.4))-.055,step(vec3(.0031308),linear)),1.);})";
 } // namespace
 Renderer::Renderer(GlFunctions &api)
     : gl(api), scene(api, shaders::vertex, shaders::fragment), sky(api, skyVS, skyFS),
@@ -90,7 +91,11 @@ void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsi
         p.uniform("sunDirection",sun);
         p.uniform("sunlight",sunlight);
     };
+    // Sun elevation and strength drive daylight; keep a small twilight floor.
+    double daylight=.025+.975*smooth(-.10,.25,sun.y)*std::clamp(lighting.sunIntensity/.83f,0.f,1.f);
     view(sky);
+    sky.uniform("horizonColor",lighting.horizonColor*daylight);
+    sky.uniform("zenithColor",lighting.zenithColor*daylight);
     skyTriangle.draw();
     glEnable(GL_DEPTH_TEST);
     view(scene);
@@ -98,8 +103,10 @@ void Renderer::render(const Camera &cam, std::span<const RigidBody> bodies, unsi
     scene.integer("depthPass",0);
     scene.integer("shadowEnabled",shadows);
     scene.integer("sunDepth",0);
-    scene.uniform("ambient",lighting.ambient);
-    scene.uniform("horizon",float(radius*Side));
+    scene.uniform("ambient",lighting.ambient*daylight);
+    scene.uniform("groundFill",lighting.groundFill*daylight);
+    scene.uniform("fogColor",lighting.horizonColor*daylight);
+    scene.uniform("horizon",float(radius*Side)*std::max(.01f,lighting.fogDistanceScale));
     shadowMap.sample();
     // Bounded insertion keeps the eight closest enabled lights, stable for ties.
     std::array<const Entity*,8> lights{};

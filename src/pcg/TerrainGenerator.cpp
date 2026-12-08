@@ -15,6 +15,16 @@ double TerrainGenerator::raw(double x, double z, const Climate &b) const {
     }
     return std::lerp(5., elevation, smooth(4, 13, std::hypot(x, z)));
 }
+double TerrainGenerator::heightAt(double x,double z) const {
+    const double center=raw(x,z,climate.at(x,z));
+    double height=center;
+    for(Vec3 offset : {Vec3{-Step,0,0},Vec3{Step,0,0},Vec3{0,0,-Step},Vec3{0,0,Step}}) {
+        const auto wx=x+offset.x,wz=z+offset.z;
+        const double delta=raw(wx,wz,climate.at(wx,wz))-center;
+        height+=std::copysign(.12*std::max(0.,std::abs(delta)-1.45),delta);
+    }
+    return height;
+}
 void TerrainGenerator::generate(Chunk &c) const {
     constexpr int pitch = Width + 2;
     std::array<double, pitch * pitch> halo{};

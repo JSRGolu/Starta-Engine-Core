@@ -64,6 +64,9 @@ Mesh ChunkMesher::sphere() {
             triangle(m, a, c, d, {.9, .53, .19}, a + c + d);
         }
     }
+    for (auto &v : m) {
+        v.nx=v.x; v.ny=v.y; v.nz=v.z;
+    }
     return m;
 }
 } // namespace starta

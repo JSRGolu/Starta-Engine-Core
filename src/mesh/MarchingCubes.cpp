@@ -1,4 +1,7 @@
 #include "pcg/BiomeType.hpp"
+#include "pcg/CaveGenerator.hpp"
+#include <optional>
+#include "pcg/TerrainGenerator.hpp"
 #include "mesh/MarchingCubes.hpp"
 #include "pcg/StructureGenerator.hpp"
 namespace starta {
@@ -27,6 +30,40 @@ void MarchingCubes::extractInto(Mesh &mesh, const Chunk &c, const Seeds &seeds) 
     mesh.reserve(9000);
     StructureGenerator roads(seeds);
     auto base = origin(c.coord);
+    TerrainGenerator terrain(seeds);
+    const Seed caveSeed=SeedRouter::derive(seeds,Algorithm::Caves);
+    // At a shared face, evaluate both sides of the slope using the same base epoch.
+    // This keeps normals independent of which neighboring chunks are currently resident.
+    std::vector<Vec3> gradients(c.field.size());
+    std::vector<bool> ready(c.field.size());
+    struct Column {double height, protect; Vec3 profile;};
+    std::array<std::optional<Column>,(Width+2)*(Width+2)> columns{};
+    auto boundarySample=[&](int x,int y,int z) {
+        double wx=base.x+x*Step, wz=base.z+z*Step;
+        auto &column=columns[(z+1)*(Width+2)+x+1];
+        if (!column) {
+            auto profile=CaveGenerator::tunnelProfile(caveSeed,wx,wz);
+            double protect=std::max(1-smooth(1.5,3.5,roads.roadDistance(wx,wz)),
+                                1-smooth(4,8,std::hypot(wx,wz)));
+            column=Column{terrain.heightAt(wx,wz),protect,profile};
+        }
+        return CaveGenerator::density(caveSeed,{wx,double(Bottom+y*Step),wz},
+                                      column->height,column->profile.x,column->profile.y,3.3,column->protect);
+    };
+    auto gradient=[&](int x,int y,int z) {
+        auto i=Chunk::sampleIndex(x,y,z);
+        if(!ready[i]) {
+            int lo=std::max(y-1,0), hi=std::min(y+1,Levels);
+            gradients[i]={
+                x==0 || x==Cells ? boundarySample(x+1,y,z)-boundarySample(x-1,y,z)
+                                 : c.sample(x+1,y,z)-c.sample(x-1,y,z),
+                2.*(c.sample(x,hi,z)-c.sample(x,lo,z))/(hi-lo),
+                z==0 || z==Cells ? boundarySample(x,y,z+1)-boundarySample(x,y,z-1)
+                                 : c.sample(x,y,z+1)-c.sample(x,y,z-1)};
+            ready[i]=true;
+        }
+        return gradients[i];
+    };
     constexpr int tetra[][4] = {{0, 1, 3, 7}, {0, 1, 5, 7}, {0, 2, 3, 7},
                                 {0, 2, 6, 7}, {0, 4, 5, 7}, {0, 4, 6, 7}};
     for (int z = 0; z < Cells; ++z) {
@@ -60,6 +97,9 @@ void MarchingCubes::extractInto(Mesh &mesh, const Chunk &c, const Seeds &seeds) 
                             double(Bottom + (y + ((v >> 1) & 1)) * Step),
                             double((z + (v >> 2)) * Step)};
                 }
+                std::array<Vec3,8> normals;
+                for(int v=0;v<8;++v)
+                    normals[v]=gradient(x+(v&1),y+((v>>1)&1),z+(v>>2));
                 auto cut = [&](int a, int b) {
                     // Always interpolate in positive lattice-index order, including on shared
                     // faces.
@@ -82,7 +122,18 @@ void MarchingCubes::extractInto(Mesh &mesh, const Chunk &c, const Seeds &seeds) 
                     color = color * (1 - cliff) + Vec3{.32, .34, .32} * cliff;
                     double track = road * smooth(.5, .85, n.y);
                     color = color * (1 - track) + Vec3{.6, .49, .33} * track;
+                    const auto first=mesh.size();
                     triangle(mesh, a, b, d, color, air);
+                    for(auto i=first;i<mesh.size();++i) {
+                        auto &v=mesh[i];
+                        Vec3 uv=(Vec3{v.x,v.y,v.z}-p[0])*(1./Step), g{};
+                        for(int k=0;k<8;++k) {
+                            double w=(k&1 ? uv.x : 1-uv.x)*(k&2 ? uv.y : 1-uv.y)*(k&4 ? uv.z : 1-uv.z);
+                            g+=normals[k]*w;
+                        }
+                        g=unit(g,n);
+                        v.nx=g.x;v.ny=g.y;v.nz=g.z;
+                    }
                 };
                 for (auto &t : tetra) {
                     int solid[4], air[4], ns = 0, na = 0;

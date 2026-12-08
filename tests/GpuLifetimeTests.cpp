@@ -61,6 +61,24 @@ void lightingChecks(GlFunctions &gl) {
         glReadPixels(x,120,1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
         return rgba;
     };
+    // A lone planar receiver must agree with the unshadowed reference across the full PCF footprint.
+    cube.mesh->visible=false;
+    stage.lighting.shadowRange=48;
+    for(Vec3 sun:{stage.lighting.sunDirection,Vec3{1,.35,.2},Vec3{1,.15,.2}}) {
+        stage.lighting.sunDirection=sun;
+        std::array<GLubyte,120*80*4> reference{}, actual{};
+        stage.lighting.shadows=false;
+        render();
+        glReadPixels(100,80,120,80,GL_RGBA,GL_UNSIGNED_BYTE,reference.data());
+        stage.lighting.shadows=true;
+        render();
+        glReadPixels(100,80,120,80,GL_RGBA,GL_UNSIGNED_BYTE,actual.data());
+        for(size_t i=0;i<actual.size();++i)
+            if(std::abs(int(reference[i])-int(actual[i]))>2)
+                throw std::runtime_error("Unobstructed plane shadowed itself");
+    }
+    cube.mesh->visible=true;
+    stage.lighting.shadowRange=16;
     stage.lighting.sunDirection={1,1,0};
     render();
     if(pixel(122)[0]+50>=pixel(198)[0]) throw std::runtime_error("Missing west shadow");

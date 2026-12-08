@@ -35,8 +35,12 @@ MeshAsset PrimitiveFactory::createCylinder() {
         for (int i = 0; i < 24; ++i) {
             auto rim = [](int j) { return Vec3{std::cos(j * pi / 12), -1, std::sin(j * pi / 12)}; };
             auto a = rim(i), b = rim(i + 1), normal = Vec3{a.x + b.x, 0, a.z + b.z};
+            auto sideStart=m.size();
             triangle(m, a, b, b + height, white, normal);
             triangle(m, a, b + height, a + height, white, normal);
+            for (size_t k=sideStart;k<m.size();++k) {
+                m[k].nx=m[k].x; m[k].ny=0; m[k].nz=m[k].z;
+            }
             triangle(m, {0, -1, 0}, a, b, white, {0, -1, 0});
             triangle(m, {0, 1, 0}, a + height, b + height, white, {0, 1, 0});
         }

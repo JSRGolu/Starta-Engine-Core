@@ -74,12 +74,12 @@ void biomes() {
     }
     require(seen.size() == 4, "missing biome");
 }
-using EdgePoint = std::pair<float, float>;
+using EdgePoint = std::array<float,5>;
 std::set<EdgePoint> boundary(const Mesh &mesh, bool east, float face) {
     std::set<EdgePoint> points;
     for (auto v : mesh) {
         if ((east ? v.x : v.z) == face) {
-            points.emplace(east ? v.z : v.x, v.y);
+            points.insert({east ? v.z : v.x, v.y, v.nx, v.ny, v.nz});
         }
     }
     return points;

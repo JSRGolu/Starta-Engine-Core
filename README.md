@@ -131,6 +131,10 @@ Press **R** to recreate the scene. Register more factories with `scenes.add(...)
 
 ### Lighting
 
+[Before](docs/lighting/before.png) and [after](docs/lighting/after.png) show the same camera, sun direction and geometry. Mesh colors and tints are authored in sRGB. The renderer decodes them, applies lighting and fog in linear space, and encodes the display color. The HUD uses its own display-space pipeline.
+
+Set `lighting.ambient` for upward-facing sky fill and `lighting.groundFill` for downward-facing surfaces. `horizonColor` also supplies the distant fog color, `zenithColor` sets the upper sky, and `fogDistanceScale` scales its reach. These environment colors are linear RGB. The environment dims with sun elevation and intensity.
+
 Set `lighting.sunDirection` to a world-space vector pointing **toward** the sun. Sun color, intensity and ambient skylight are scene settings. The renderer uses a camera-centered 1024 × 1024 depth map for sun shadows. The default shadow half-width is 48 world units. Tune `lighting.shadowRange` for the scale of your scene, or set `lighting.shadows = false` to skip the pass.
 
 To create a local light inside a scene, use `spawn("Lamp", {2, 3, 1}).pointLight = starta::PointLightComponent{{1, .6, .3}, 2.f, 8.f};`. The fields are RGB color, intensity and range. Moving the entity moves the light. The renderer uses the eight nearest active point lights and computes cast shadows for the sun. [Scene lighting](include/scene/SceneLighting.hpp) · [Point light](include/scene/PointLightComponent.hpp)
