@@ -1,0 +1,23 @@
+#pragma once
+namespace starta {
+class Scene;
+class Entity;
+class Behavior {
+    friend class Entity;
+    friend class Scene;
+    Entity *owner = nullptr;
+    bool started = false;
+
+  protected:
+    Entity &entity() const { return *owner; }
+    Scene &scene() const;
+
+  public:
+    virtual ~Behavior() = default;
+    virtual void onStart() {}
+    virtual void onUpdate(double) {}
+    virtual void onFixedUpdate(double) {}
+    virtual void onCollisionEnter(Entity *) {}
+    virtual void onTriggerEnter(Entity *) {}
+};
+} // namespace starta

@@ -1,0 +1,131 @@
+#include "scene/Scene.hpp"
+namespace starta {
+namespace {
+/// Entry/exit intersections of upright analytic solids. Rays starting inside report the exit.
+std::optional<RayHit> intersect(Entity *e, RigidBody b, Ray ray, double limit) {
+    Vec3 o = ray.origin - b.position, d = ray.direction;
+    std::optional<RayHit> result;
+    auto accept = [&](double t, Vec3 n) {
+        if (t >= 0 && t <= limit && (!result || t < result->distance))
+            result = RayHit{e, ray.origin + d * t, unit(n), t};
+    };
+    if (b.shape == Shape::Box) {
+        double lo = -INFINITY, hi = INFINITY;
+        Vec3 enter{}, leave{};
+        auto slab = [&](double pos, double dir, double extent, Vec3 axis) {
+            if (std::abs(dir) < 1e-12)
+                return std::abs(pos) <= extent;
+            double a = (-extent - pos) / dir, c = (extent - pos) / dir;
+            Vec3 n = axis * (-1), m = axis;
+            if (a > c) {
+                std::swap(a, c);
+                std::swap(n, m);
+            }
+            if (a > lo) {
+                lo = a;
+                enter = n;
+            }
+            if (c < hi) {
+                hi = c;
+                leave = m;
+            }
+            return lo <= hi;
+        };
+        if (slab(o.x, d.x, b.half.x, {1, 0, 0}) && slab(o.y, d.y, b.half.y, {0, 1, 0}) &&
+            slab(o.z, d.z, b.half.z, {0, 0, 1})) {
+            accept(lo, enter);
+            accept(hi, leave);
+        }
+    } else {
+        double seg = b.shape == Shape::Capsule ? b.segment : 0;
+        auto roots = [&](double a, double halfB, double c, auto test) {
+            auto disc = halfB * halfB - a * c;
+            if (a < 1e-14 || disc < 0)
+                return;
+            auto root = std::sqrt(disc);
+            test((-halfB - root) / a);
+            test((-halfB + root) / a);
+        };
+        if (seg > 0)
+            roots(d.x * d.x + d.z * d.z, o.x * d.x + o.z * d.z,
+                  o.x * o.x + o.z * o.z - b.radius * b.radius, [&](double t) {
+                      auto p = o + d * t;
+                      if (std::abs(p.y) <= seg)
+                          accept(t, {p.x, 0, p.z});
+                  });
+        for (int side : {-1, 1}) {
+            Vec3 local = o - Vec3{0, side * seg, 0};
+            roots(1, dot(local, d), dot(local, local) - b.radius * b.radius, [&](double t) {
+                auto p = local + d * t;
+                if (seg == 0 || side * p.y >= 0)
+                    accept(t, p);
+            });
+            if (!seg)
+                break;
+        }
+    }
+    return result;
+}
+} // namespace
+std::optional<RayHit> PhysicsEngine::raycast(const Scene &s, Ray ray, double range,
+                                             const Entity *ignore, bool triggers) const {
+    if (!std::isfinite(range) || range <= 0 || !std::isfinite(length(ray.origin)) ||
+        !std::isfinite(length(ray.direction)) || length(ray.direction) < 1e-10)
+        return {};
+    ray.direction = unit(ray.direction);
+    std::optional<RayHit> best;
+    auto consider = [&](Entity *e, RigidBody b) {
+        if (auto hit = intersect(e, b, ray, range)) {
+            best = hit;
+            range = hit->distance;
+        }
+    };
+    for (auto &e : s.entities())
+        if (e->active() && e.get() != ignore && e->collider &&
+            (triggers || !e->collider->isTrigger))
+            consider(e.get(), e->shape());
+    if (s.procedural) {
+        // Query only resident chunk bounds; exact mesh triangles include caves, vegetation and
+        // ruins.
+        for (auto &c : s.terrain.residents()) {
+            auto base = origin(c.coord);
+            RigidBody bounds;
+            bounds.shape = Shape::Box;
+            bounds.half = {Side * .5, Levels * Step * .5 + 12, Side * .5};
+            bounds.position = base + Vec3{Side * .5, Bottom + Levels * Step * .5, Side * .5};
+            auto local = ray.origin - bounds.position;
+            bool inside = std::abs(local.x) <= bounds.half.x &&
+                          std::abs(local.y) <= bounds.half.y && std::abs(local.z) <= bounds.half.z;
+            if (!inside && !intersect(nullptr, bounds, ray, range))
+                continue;
+            const auto &mesh = s.procedural->mesh(c);
+            for (size_t i = 0; i + 2 < mesh.size(); i += 3) {
+                auto point = [&](size_t j) {
+                    auto &v = mesh[i + j];
+                    return base + Vec3{v.x, v.y, v.z};
+                };
+                auto a = point(0), ab = point(1) - a, ac = point(2) - a,
+                     p = cross(ray.direction, ac);
+                auto det = dot(ab, p);
+                if (std::abs(det) < 1e-10)
+                    continue;
+                auto offset = ray.origin - a;
+                double u = dot(offset, p) / det;
+                if (u < 0 || u > 1)
+                    continue;
+                auto q = cross(offset, ab);
+                double v = dot(ray.direction, q) / det;
+                if (v < 0 || u + v > 1)
+                    continue;
+                double t = dot(ac, q) / det;
+                if (t < 0 || t >= range)
+                    continue;
+                range = t;
+                best = RayHit{nullptr, ray.origin + ray.direction * t,
+                              unit(cross(ab, ac)) * (det > 0 ? 1 : -1), t};
+            }
+        }
+    }
+    return best;
+}
+} // namespace starta
