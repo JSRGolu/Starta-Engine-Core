@@ -1,60 +1,127 @@
 # Starta Engine Core
 
-Starta is a reusable C++20 engine for desktop 3D projects. Copy this directory into your project, link a CMake target, and supply a scene and a `main()`. Your project owns its game rules, assets and executable. Starta supplies the scene lifecycle, physics, procedural terrain, cameras, PBR materials and textures, cascaded shadows, reflections, linear HDR post-processing, and a high-DPI windowed runtime with a native-resolution HUD.
+**Starta Engine Core** is a self-contained, reusable **C++20** 3D game and application engine for desktop platforms (**macOS**, **Windows**, and **Linux**). Embed it into any project via CMake, link a single static library target, and author your scenes, behaviors, assets, and executable cleanly outside the engine tree.
 
-| Link this target | When to use it |
-| --- | --- |
-| **StartaEngineLib** | For a windowed application. Includes StartaCore, SFML input, the OpenGL 3.3 Core renderer and a HUD. |
-| **StartaCore** | For a simulation, generation tool or headless test. Call `Scene::tick` yourself to advance time and supply input. |
+Starta provides a fixed-timestep scene runtime, 6-stage linear HDR PBR renderer (OpenGL 3.3 Core), transparency pipeline, GPU-instanced HDR particle system, 3D ribbon trails, dynamic 24-hour atmosphere & height fog, `.obj`/`.mtl` and glTF 2.0 (`.glb`/`.gltf`) model & skeletal animation importing, a 100% in-house 3D spatial audio & DSP engine (CoreAudio / WASAPI / ALSA), physics & raycasting, and streamed procedural terrain.
 
-## Start a new project
+> **Note:** This engine is developed using generative AI.
 
-Arrange your files as follows. Keep your own source alongside the copied engine directory so you can replace the engine independently.
+---
+
+## Table of Contents
+
+- [CMake Library Targets](#cmake-library-targets)
+- [Implemented Features](#implemented-features)
+- [Quick Start](#quick-start)
+- [Developer Guide](#developer-guide)
+  - [1. Scenes, Entities, Hierarchies & Behaviors](#1-scenes-entities-hierarchies--behaviors)
+  - [2. Windowing, Graphics Settings & Input Controls](#2-windowing-graphics-settings--input-controls)
+  - [3. Materials, 6-Channel PBR & Transparency](#3-materials-6-channel-pbr--transparency)
+  - [4. Importing 3D Models, Textures & Skeletal Animations](#4-importing-3d-models-textures--skeletal-animations)
+  - [5. Lighting, Shadows, Reflections & Post-Processing](#5-lighting-shadows-reflections--post-processing)
+  - [6. HDR Particles, 3D Ribbon Trails & Dynamic Atmosphere](#6-hdr-particles-3d-ribbon-trails--dynamic-atmosphere)
+  - [7. Built-in 3D Audio Engine & DSP](#7-built-in-3d-audio-engine--dsp)
+  - [8. Physics, Picking, Cameras & Native HUD](#8-physics-picking-cameras--native-hud)
+  - [9. Streamed Procedural Worlds](#9-streamed-procedural-worlds)
+- [Render Pipeline & Performance](#render-pipeline--performance)
+- [Building & Running Engine Tests](#building--running-engine-tests)
+- [Repository Layout](#repository-layout)
+- [License](#license)
+
+---
+
+## CMake Library Targets
+
+| Target | Purpose | Includes |
+| --- | --- | --- |
+| **`StartaEngineLib`** | Full desktop application target | `StartaCore`, SFML 2.6 window/input, OpenGL 3.3 Core renderer, native OS audio output (CoreAudio / WASAPI / ALSA), and native-resolution HUD |
+| **`StartaCore`** | Headless simulation, tooling, or server target | Scene graph, behaviors, physics, raycasting, asset loaders, skeletal animation, particle simulation, audio mixer/DSP/WAV loader, and procedural world generation (no OpenGL or window required) |
+
+---
+
+## Implemented Features
+
+### Scene & Runtime Architecture
+- **Entity / Component Scene Model:** `Entity` with `O(1)` ID lookup (`Scene::find`), optional components (`Mesh`, `InstancedMesh`, `SkinnedMesh`, `ParticleEmitter`, `Trail`, `PointLight`, `ReflectionProbe`, `AudioSource`, `Collider`, `RigidBody`), and `SceneManager` for runtime scene switching.
+- **Transform Hierarchies:** Dirty-flagged parent-child transforms (`setParent` / `clearParent`) with cycle rejection, cascade subtree destruction, and static-subtree caching.
+- **Multi-Behavior Scripting & Keyframe Animation:** Attach multiple `Behavior` scripts per entity (`onStart`, `onUpdate`, `onFixedUpdate`, `onCollisionEnter`, `onTriggerEnter`), plus procedural/keyframe `Animator` clips.
+- **Decoupled Simulation & High-Refresh Presentation:** Deterministic **60 Hz** `FixedClock` simulation with `FixedClock::alpha()` transform interpolation, independent of VSync or frame-cap rate.
+
+### Rendering, Materials & Lighting (OpenGL 3.3 Core)
+- **Linear HDR PBR Pipeline:** `RGBA16F` rendering with Cook-Torrance GGX specular/metallic shading, hardware **MSAA 2× / 4×**, post-tonemap **FXAA**, half-resolution depth **SSAO**, half-resolution **HDR bloom**, manual exposure, **Khronos PBR Neutral / ACES** tone mapping, color grading, and single-point sRGB display encoding.
+- **6-Channel PBR Materials:** Base Color (sRGB), Tangent-Space Normal Map (screen-space cotangent TBN), Parallax Height Map (8-layer Steep Parallax Occlusion Mapping), Roughness / packed Metallic-Roughness, Material AO, and HDR Emissive Map, plus seed-driven procedural materials (`Stone`, `DirtRoad`, `Grass`, `CliffRock`, `Metal`) with auto-synthesized Sobel normal/height relief and world-space triplanar mapping.
+- **Shadows, Lights & Reflections:** Up to **2 stabilized directional shadow cascades** with frustum-culled casters, up to **8 view-ranked local point lights & spotlights**, mipmapped HDR `SkyProbe` environment reflections, on-demand local `ReflectionProbeComponent` cubemaps, and half-resolution `GL_CLIP_DISTANCE0` planar water reflections.
+- **Transparency Pipeline:** `AlphaMode::Opaque`, `AlphaMode::Mask` (alpha-tested cutouts casting **perforated shadows**), and back-to-front sorted `AlphaMode::Blend` supporting `BlendStyle::Alpha` (Fresnel sky-reflecting stained glass via `MaterialAsset::glass()`) and `BlendStyle::Additive` (glowing energy fields via `MaterialAsset::hologram()`).
+
+### VFX, Trails & Dynamic Atmosphere
+- **GPU-Instanced HDR Particle System:** Deterministic CPU simulation (`Point`, `Sphere`, `Box`, `Cone` emitters; world/local space; continuous rates + `emitBurst`; gravity/drag; floor bouncing; color/size/opacity/HDR-emission curves), 6 one-line presets (`fire`, `smoke`, `sparks`, `fireflies`, `rain`, `magicAura`), procedural mipmapped sprites (`SoftGlow`, `SmokePuff`, `Spark`, `Ring`), and GPU-instanced camera-facing or velocity-stretched billboards feeding HDR bloom.
+- **3D Ribbon Trails:** `TrailComponent` samples moving entities (or animated skeleton bones) into camera-facing, tapered, color-graded HDR ribbon strips.
+- **Dynamic Sky, Height Fog & 24h Time of Day:** Rayleigh/Mie horizon & sunset scattering, optional scrolling FBM sky clouds, twilight/night starfield & moon (synced live into `SkyProbe`), closed-form analytic exponential height fog with sun in-scattering, and `TimeOfDay::apply` / `TimeOfDayController`.
+
+### Asset Import & Skeletal Animation
+- **3D Model Formats:** Wavefront **`.obj` + `.mtl`** (fast zero-allocation pointer parser with `s 1`/`s off` area-weighted smooth normals and `d`/`Tr` opacity) and **glTF 2.0 (`.glb` / `.gltf`)** (meshes, UVs, PBR textures, `alphaMode`/`alphaCutoff`, node hierarchies, skins, and `STEP`/`LINEAR`/`CUBICSPLINE` animations).
+- **Texture Formats:** **PNG, JPG, TGA, BMP, GIF, PSD** via `TextureLoader` (privately vendored `stb_image`, never exposed in public headers) with enforced sRGB (`loadAlbedo`) vs. linear (`loadLinear`) color spaces.
+- **Skeletal Skinning & Asset Deduplication:** Up to **128 bones** per skinned mesh uploaded via `BoneBlock` UBO (skinned in both color and shadow passes), `AnimationPlayer` with smooth SLERP cross-fading and `findNode(name)` bone attachment, weak-pointer `AssetCache` deduplication (enabling automatic GPU instancing), and bundle-safe `AssetPaths`.
+
+### Built-in 3D Audio Engine & DSP
+- **100% In-House C++20 DSP:** 64-voice **48 kHz** float32 stereo `AudioMixer` with lock-free SPSC queues, zero heap allocations on the audio thread, 4-point Hermite resampling, micro-ramp click suppression, smart voice stealing, 5 mixing buses (`Master`, `Sfx`, `Music`, `Ambience`, `Ui`), per-voice Biquad filters, 8-comb/4-allpass algorithmic `StereoReverb` (`Room`, `Hall`, `Cave`, `Outdoor`), and a Master soft-knee limiter.
+- **3D Spatialization & Synthesis:** Constant-power stereo panning, `InverseClamped` / `Linear` / `Exponential` attenuation, rear-hemisphere & distance air-absorption rolloff, Doppler pitch shifting, music cross-fading, zero-dependency `.wav` decoding (8/16/24/32-bit PCM & 32-bit float), procedural `SoundSynth`, and native CoreAudio / WASAPI / ALSA streaming.
+
+### Physics, Performance & Procedural Worlds
+- **Physics & Picking:** Box, Sphere, and Capsule colliders, dynamic rigid bodies, trigger volumes, contact callbacks, `CharacterMotor`, and scale/DPI-invariant `Projection::screenToWorldRay` + `PhysicsEngine::raycast`.
+- **Culling, Batching & Telemetry:** Exact 6-plane frustum culling, automatic GPU instancing for shared `(mesh, material)` pairs, explicit `InstancedMeshComponent` for 10,000+ static props, UV-welded index buffers, distance/LOD culling, optional Z pre-pass, GPU-timed dynamic resolution scaling, and live `F3` CPU/GPU/audio telemetry.
+- **Procedural Worlds:** Deterministic multi-biome Marching Cubes terrain streaming with caves, structures, flora scatter, isolated seed routing, and temporal epochs (`Scene::enableWorld`).
+
+---
+
+## Quick Start
+
+### 1. Prerequisites
+
+- **CMake 3.24+** and a **C++20** compiler (AppleClang / Clang / GCC / MSVC)
+- Desktop **OpenGL 3.3 Core** driver (for windowed apps; headless `StartaCore` needs no GPU)
+- **SFML 2.6** (`window` and `system` components) — automatically fetched (checksum-verified `2.6.2`) if not already installed on the system. For offline builds, pass `-DFETCHCONTENT_SOURCE_DIR_SFML=/path/to/SFML-2.6.2`.
+
+Platform notes:
+- **macOS:** `xcode-select --install` and `brew install cmake` (uses native AppKit, OpenGL, and CoreAudio).
+- **Windows:** Visual Studio 2022 with *Desktop development with C++* and Windows SDK (uses native Win32, OpenGL, and WASAPI).
+- **Ubuntu / Debian:** `sudo apt install build-essential cmake libgl1-mesa-dev libx11-dev libxrandr-dev libxcursor-dev libudev-dev` (runtime-probes `libasound.so.2` for ALSA audio).
+
+### 2. Project Layout
+
+Keep your application code outside `Starta Engine Core/` so the engine can be updated cleanly:
 
 ```text
-MyProject/
+MyGame/
 ├── CMakeLists.txt
 ├── main.cpp
-└── Starta Engine Core/
-    ├── CMakeLists.txt
-    ├── include/
-    ├── src/
-    ├── tests/
-    ├── docs/
-    ├── README.md
-    └── LICENSE
+├── Assets/                  # Your .glb, .obj, .png, .wav files
+└── Starta Engine Core/      # Copied or submoduled engine directory
 ```
 
-### 1. Install the build prerequisites
-
-Use CMake **3.24 or newer**, a C++20 compiler, and a build tool. The default configuration locates OpenGL, threads and SFML 2.6 window/system development files. If CMake cannot find SFML, it downloads the checksum-pinned SFML 2.6.2 source archive. Starta includes its own built-in real-time 3D audio engine (using Apple CoreAudio on macOS, WASAPI on Windows, and runtime-probed ALSA on Linux — zero external audio dependencies). Running a window requires a graphical session and a desktop OpenGL 3.3 Core driver.
-
-- **macOS:** Install Apple Command Line Tools with `xcode-select --install`, then install CMake and put its command-line tools on your PATH. The build uses the macOS SDK for OpenGL and native mouse input.
-- **Windows:** Install Visual Studio 2022 with Desktop development with C++, a Windows SDK and CMake. Match your SFML package architecture to your compiler target. With shared SFML, put its runtime DLLs next to your executable or on PATH.
-- **Ubuntu/Debian:** For an X11 source build, install `build-essential cmake libgl1-mesa-dev libx11-dev libxrandr-dev libxcursor-dev libudev-dev`. Check `cmake --version` against the minimum above.
-
-For an offline configure with SFML 2.6.2 already extracted, append `-DFETCHCONTENT_SOURCE_DIR_SFML=/absolute/path/to/SFML-2.6.2` to your first CMake configure command.
-
-### 2. Create the application's CMakeLists.txt
+### 3. `CMakeLists.txt`
 
 ```cmake
 cmake_minimum_required(VERSION 3.24)
-project(MyProject LANGUAGES CXX)
+project(MyGame LANGUAGES CXX)
 
 add_subdirectory("Starta Engine Core" starta)
-add_executable(MyProject main.cpp)
-target_link_libraries(MyProject PRIVATE StartaEngineLib)
+
+add_executable(MyGame main.cpp)
+target_link_libraries(MyGame PRIVATE StartaEngineLib)
 ```
 
-The library target supplies its public include directories, C++20 requirement and link dependencies. Engine tests default to off when the engine is included as a subdirectory.
+Engine unit tests default to `OFF` when `Starta Engine Core` is included via `add_subdirectory`.
 
-### 3. Create main.cpp
-
-This scene drops a rotating metallic cube onto a stone floor. The sun casts its shadow, the camera follows the cube, MSAA 4× and neutral HDR tone mapping are active, and the HUD displays the scene name at native resolution.
+### 4. Minimal Application (`main.cpp`)
 
 ```cpp
+#include "audio/SoundSynth.hpp"
 #include "game/GameHost.hpp"
 #include "mesh/PrimitiveFactory.hpp"
+#include "scene/ParticleEmitterComponent.hpp"
+#include "scene/SceneManager.hpp"
+#include <array>
 #include <string_view>
 
 class Spin final : public starta::Behavior {
@@ -66,144 +133,373 @@ class Spin final : public starta::Behavior {
 class Workshop final : public starta::Scene {
     void build() override {
         using namespace starta;
+
+        // Textured stone floor with procedural normal/height relief
         auto& floor = spawn("Floor", {0, -0.5, 0});
-        floor.transform.scale = {7, 0.5, 7};
+        floor.transform.scale = {8, 0.5, 8};
         floor.mesh = MeshComponent{PrimitiveFactory::createCube()};
-        floor.mesh->material = MaterialAsset::stone({0.58, 0.66, 0.58});
+        floor.mesh->material = MaterialAsset::stone({0.62, 0.65, 0.62});
         floor.collider = ColliderComponent{Shape::Box, floor.transform.scale};
 
-        auto& cube = spawn("Cube", {0, 3, 0});
+        // Dynamic metallic cube with a glowing HDR fire emitter attached
+        auto& cube = spawn("Cube", {0, 3.0, 0});
         cube.mesh = MeshComponent{PrimitiveFactory::createCube()};
         cube.mesh->material = MaterialAsset::metal({0.92, 0.68, 0.34}, 0.22f);
         cube.collider = ColliderComponent{Shape::Box, {1, 1, 1}};
         cube.body.emplace();
+        cube.particles = ParticleEmitterComponent::fire(0.8f);
         cube.attach<Spin>();
 
-        lighting.sunDirection = {-1, 1, 0.3};
+        // Lighting, HDR bloom & 3D chime on launch
+        lighting.sunDirection = {-0.8, 1.0, 0.4};
+        lighting.cloudCoverage = 0.35f;
         lighting.post.bloom = true;
+
+        const std::array<float, 3> chord{523.25f, 659.25f, 783.99f};
+        audio.setReverb(ReverbPreset::Room);
+        audio.playAt(SoundSynth::chime(chord, 0.8f, 0.45f), {0, 2, 0});
+
         cameraTarget = cube.id;
         rig.mode = CameraMode::ThirdPerson;
         rig.follow(cube.transform.position, 0);
     }
 
     void drawHud(starta::HudCanvas& hud) const override {
-        hud.text(24, 24, "WORKSHOP", 2);
+        hud.text(24, 24, "MY STARTA APP", 2, {1.0, 0.94, 0.82});
     }
 };
 
 int main(int argc, char** argv) {
     starta::SceneManager scenes;
     scenes.add("Workshop", [] { return std::make_unique<Workshop>(); });
+
     starta::GraphicsSettings graphics;
+    graphics.width = 1280;
+    graphics.height = 720;
+    graphics.highDpi = true;
     graphics.antialiasing = starta::Antialiasing::Msaa4;
+    graphics.debugOverlay = true;
+
     bool smoke = argc == 2 && std::string_view(argv[1]) == "--smoke-test";
     return starta::GameHost{graphics}.run(scenes, smoke);
 }
 ```
 
-### 4. Build and launch
+### 5. Build & Run
 
-From **MyProject**, using a single-configuration generator on macOS or Linux:
-
+**macOS / Linux:**
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target MyProject --parallel
-./build/MyProject
+cmake --build build --target MyGame --parallel
+./build/MyGame
 ```
 
-With Visual Studio on Windows:
-
+**Windows (Visual Studio 2022):**
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --target MyProject --config Release --parallel
-.\build\Release\MyProject.exe
+cmake --build build --target MyGame --config Release --parallel
+.\build\Release\MyGame.exe
 ```
 
-Press **R** to recreate the scene. Register more factories with `scenes.add(...)` and the host can switch among the first nine using number keys. With `graphics.debugOverlay = true`, press **F3** for live CPU/GPU timings, **Shift+F3** to cycle render scale (`100/85/75/50%`), and **F4** to cycle anti-aliasing (`OFF/MSAA 2X/MSAA 4X/FXAA`). Run the example with `--smoke-test` for a 90-frame graphical check that exercises scales, AA modes, and scene reloads, then exits automatically.
+Pass `--smoke-test` to run an automated 90-frame HDR graphics check across render scales, AA modes, and scene reloads, then exit with status `0`.
 
-**CLion:** Open the outer MyProject directory, select a CMake toolchain and profile, reload the project, and run the MyProject target. **VS Code:** Open the same outer directory, install C/C++ and CMake Tools, select your compiler kit, configure, build and select MyProject as the launch target.
+---
 
-## Engine API
+## Developer Guide
 
-| Task | Entry point and behavior |
+### 1. Scenes, Entities, Hierarchies & Behaviors
+
+Headers: [`Scene.hpp`](include/scene/Scene.hpp) · [`Entity.hpp`](include/scene/Entity.hpp) · [`Behavior.hpp`](include/scene/Behavior.hpp) · [`Animator.hpp`](include/scene/Animator.hpp) · [`SceneManager.hpp`](include/scene/SceneManager.hpp)
+
+- Override `Scene::build()` to populate entities, `Scene::onUpdate(double dt)` for per-frame scene logic, and `Scene::drawHud(HudCanvas&)` for UI overlays.
+- Persist entity IDs (`std::uint64_t`) across frames and resolve them in `O(1)` via `scene.find(id)` (never cache raw `Entity*` across destruction boundaries).
+- Build articulated rigs with `child.setParent(parent.id)`. Calling `parent.destroy()` marks the entire subtree for end-of-tick cleanup.
+- Attach any number of behaviors via `entity.attach<MyBehavior>(args...)` and retrieve them with `entity.getBehavior<MyBehavior>()`.
+
+```cpp
+auto& turret = spawn("Turret", {0, 1, 0});
+auto& barrel = spawn("Barrel", {0, 0.4, -1.2});
+barrel.setParent(turret.id); // Local offset relative to Turret
+```
+
+### 2. Windowing, Graphics Settings & Input Controls
+
+Headers: [`GameHost.hpp`](include/game/GameHost.hpp) · [`GraphicsSettings.hpp`](include/render/GraphicsSettings.hpp) · [`GameInput.hpp`](include/game/GameInput.hpp) · [`FrameSize.hpp`](include/render/FrameSize.hpp)
+
+`GameHost` maintains three explicit coordinate spaces via `FrameSize`:
+1. **Window units** — mouse coordinates and HUD layout.
+2. **Drawable pixels** — physical framebuffer size (including macOS Retina when `highDpi = true`).
+3. **Scene pixels** — drawable pixels × `renderScale` (`1.0`, `0.85`, `0.75`, `0.5`, or `AutomaticScale`).
+
+#### Reading `Scene::input`
+`GameInput::lookX` and `GameInput::lookY` report **raw mouse delta in pixels** when captured in `CameraMode::FirstPerson`. Convert to radians using `cam.look(in.lookX, in.lookY)` (`0.0018` rad/px) or multiply explicitly by your desired sensitivity (e.g., `0.003` rad/px):
+
+```cpp
+constexpr double mouseSensitivity = 0.003;
+auto& cam = scene().rig.camera;
+cam.yaw = std::remainder(cam.yaw + scene().input.lookX * mouseSensitivity, 2.0 * starta::pi);
+cam.pitch = std::clamp(cam.pitch - scene().input.lookY * mouseSensitivity, -1.42, 1.42);
+```
+
+#### Built-in `GameHost` Controls
+
+| Input | Action |
 | --- | --- |
-| Create a scene | Override `Scene::build()`. Use `spawn(name, position)` to create entities, `find(id)` for `O(1)` lookups, and `child.setParent(parent.id)` / `clearParent()` to build dirty-flagged parent-child transform hierarchies (destroying a parent cascade-destroys its subtree). [Scene](include/scene/Scene.hpp) · [Entity](include/scene/Entity.hpp) |
-| Add behavior & animate | Use `entity.attach<T>()` (multiple behaviors per entity are supported; query with `getBehavior<T>()`). Implement `onStart()`, `onUpdate(dt)`, and `onFixedUpdate(dt)`. For procedural spin/bob/sway or eased keyframe clips on hierarchies, attach `Animator`. [Behavior](include/scene/Behavior.hpp) · [Animator](include/scene/Animator.hpp) |
-| Draw a mesh or scatter | Assign a shared mesh from `PrimitiveFactory` or your own mesh asset to `MeshComponent` (with optional `lods`, `maxDrawDistance`, `shadowMaxDistance`, `doubleSided`, tint, emission, and shadow casting). Identical `(mesh, material)` entities auto-instance automatically; for 10,000+ static props, attach an `InstancedMeshComponent`. [Mesh component](include/scene/MeshComponent.hpp) · [Instanced mesh](include/scene/InstancedMeshComponent.hpp) |
-| Simulate contact | Attach a box, sphere or upright capsule collider. A collider by itself is static. Add a body for dynamic motion or set `isTrigger` for overlap events. Set collider dimensions explicitly in world units. Use `onCollisionEnter` and `onTriggerEnter` for contact callbacks. [Collider](include/scene/ColliderComponent.hpp) |
-| Aim or pick | Call `rig.screenToWorldRay(x, y, width, height)` (or pass a `FrameSize`) with top-left window coordinates, then `physics.raycast(scene, ray, maxDistance)`. Rendering and picking share one `Projection`, so picking stays accurate at any render scale or DPI. A terrain hit has a point and normal with a null entity pointer. [Projection](include/render/Projection.hpp) · [Physics engine](include/physics/PhysicsEngine.hpp) |
-| Move a character | Read `scene.input` in your behavior. Forward jump presses to `CharacterMotor::requestJump()` and call `step` in fixed updates. Use `cameraTarget` and choose first-person, third-person or top-down mode for the rig. [Character motor](include/game/CharacterMotor.hpp) · [Camera rig](include/render/CameraRig.hpp) |
-| Draw a HUD | Override `Scene::drawHud` and submit window-space text, rectangles, bars or a crosshair. The HUD always rasterizes at native drawable resolution even when the 3D scene uses a lower render scale. [HUD canvas](include/game/HudCanvas.hpp) |
-| Configure graphics | Pass a `GraphicsSettings` struct to `GameHost(settings)` to set window size, windowed/fullscreen mode, high-DPI opt-in, scene render scale (`1.0`, `0.85`, `0.75`, `0.5`, or `AutomaticScale`), anti-aliasing (`Off`, `Msaa2`, `Msaa4`, `Fxaa`), VSync or frame cap, optional GPU-timed `dynamicResolution`, and the F3/F4 debug overlay. [Graphics settings](include/render/GraphicsSettings.hpp) · [Game host](include/game/GameHost.hpp) |
-| Author materials | Attach a shared `MaterialAsset` to `MeshComponent::material` for 6-channel PBR surfaces: Base Color (sRGB), Tangent-Space Normal Map (screen-space cotangent TBN), Parallax Height Map (8-layer Steep POM), Roughness / packed Metallic-Roughness, Material AO, and HDR Emissive Map, plus transparency modes (`AlphaMode::Opaque`, `Mask` with perforated cutout shadows, and `Blend` sorted back-to-front with `MaterialAsset::glass()` Fresnel reflections and `MaterialAsset::hologram()` additive energy), seed-driven procedural textures with optional `proceduralRelief`, world-space triplanar projection, or opt-in planar water reflections. [Material asset](include/render/MaterialAsset.hpp) · [Texture cache](include/render/TextureCache.hpp) |
-| Import models & animations | Load PNG/JPG/TGA/BMP images via `TextureLoader` (enforcing sRGB vs. linear color space), import `.obj`+`.mtl` (including `d`/`Tr` opacity) and binary/JSON glTF 2.0 (`.glb`/`.gltf`, including `alphaMode`/`alphaCutoff`/`baseColorFactor[3]`) scenes via `ModelLoader` (or deduplicated `AssetCache` + bundle-safe `AssetPaths`), call `model->spawnInto(scene, name, pos)` to build the node hierarchy and attach `AnimationPlayer`, then call `play(clipName, loop, blendSeconds)` for smooth SLERP cross-fading and 128-bone GPU skeletal skinning (both color and shadow passes). [Model loader](include/assets/ModelLoader.hpp) · [Texture loader](include/assets/TextureLoader.hpp) · [Asset cache](include/assets/AssetCache.hpp) · [Animation player](include/scene/AnimationPlayer.hpp) |
-| Particles, trails & atmosphere | Attach `ParticleEmitterComponent` (with 6 presets: `fire`, `smoke`, `sparks`, `fireflies`, `rain`, `magicAura`, deterministic simulation, world/local space, floor bounce, and `emitBurst`) for GPU-instanced HDR camera-facing or velocity-stretched billboards, attach `TrailComponent` for camera-facing glowing 3D ribbon trails, configure `SceneLighting` for analytic exponential height fog, scrolling clouds, Mie sunset glow, and night stars/moon, or attach `TimeOfDayController` / call `TimeOfDay::apply()` for live 24-hour lighting cycles. [Particle emitter](include/scene/ParticleEmitterComponent.hpp) · [Trail component](include/scene/TrailComponent.hpp) · [Time of day](include/scene/TimeOfDay.hpp) |
-| Play 2D/3D audio & DSP | Load `.wav` clips via `AudioLoader` (or `AssetCache::sound`) or synthesize procedural SFX via `SoundSynth`. Use `scene.audio` (`playOneShot`, `playAt`, `playMusic` with cross-fade, `setBusVolume`/`setBusMuted`, `setReverb`) or attach `AudioSourceComponent` to any entity for 3D constant-power panning, distance attenuation, rear air-absorption, Doppler pitch shift, per-voice Biquad low-pass occlusion, and stereo reverb (`Room`/`Hall`/`Cave`/`Outdoor`). [Audio mixer](include/audio/AudioMixer.hpp) · [Audio loader](include/audio/AudioLoader.hpp) · [Sound synth](include/audio/SoundSynth.hpp) · [Scene audio](include/scene/SceneAudio.hpp) |
+| **W A S D / Arrows** | `input.movement.forward` / `right` |
+| **Shift** | `input.movement.sprint` |
+| **Space** | `input.jump` |
+| **Mouse + Left-Click** | Capture look in First-Person (`lookX`/`lookY`), or `input.fire` in Third-Person / Top-Down |
+| **Esc** | Release captured mouse cursor |
+| **E / T / V** | `input.interact` / `input.epoch` / `input.cameraToggle` |
+| **1 – 9** | Switch registered scenes in `SceneManager` |
+| **R** | Reload current scene |
+| **F3 / Shift+F3** | Toggle live CPU/GPU/Audio telemetry overlay / cycle render scale (`100 → 85 → 75 → 50%`) *(when `debugOverlay = true`)* |
+| **F4** | Cycle anti-aliasing (`OFF → MSAA 2X → MSAA 4X → FXAA`) *(when `debugOverlay = true`)* |
 
-### Presentation, anti-aliasing and post-processing
+> **macOS note:** Keep window/scene titles passed to `SceneManager::add(...)` in plain ASCII (`-` instead of UTF-8 dashes) for SFML 2.6 Cocoa window title compatibility.
 
-`GameHost` separates **window units** (input and HUD layout), **drawable pixels** (physical framebuffer pixels, including macOS high-DPI opt-in via [WindowSurface](include/game/WindowSurface.hpp)), and **scene pixels** (drawable pixels multiplied by `renderScale`). [FrameSize](include/render/FrameSize.hpp) computes all three each frame and derives the projection aspect ratio from the drawable size so clicks remain pixel-accurate at every render scale.
+### 3. Materials, 6-Channel PBR & Transparency
 
-`GameHost` renders the world in linear HDR (`RGBA16F`) into an owned [RenderTarget](include/render/RenderTarget.hpp) with optional hardware **2× or 4× MSAA** (clamped to `GL_MAX_SAMPLES` and resolved before presentation). [PresentPass](include/render/PresentPass.hpp) then runs optional half-resolution depth **SSAO**, optional half-resolution **bloom**, manual **exposure**, **tone mapping** (`Neutral` Khronos PBR Neutral, `Aces`, or `None`), optional color grading, single-point sRGB display encoding, optional **FXAA**, and upscaling to drawable size—followed by the native-resolution HUD.
+Headers: [`MaterialAsset.hpp`](include/render/MaterialAsset.hpp) · [`MeshComponent.hpp`](include/scene/MeshComponent.hpp) · [`TextureCache.hpp`](include/render/TextureCache.hpp)
 
-`GraphicsSettings` enforces one frame-pacing mode at a time (`vsync` on, or `frameCap` when VSync is off) while keeping the 60 Hz simulation clock independent. `FixedClock::alpha()` interpolates moving physics bodies (and their attached child hierarchies) between 60 Hz ticks for smooth high-refresh motion. Optional `dynamicResolution` adjusts render scale from GPU pass timings using [DynamicScaler](include/render/DynamicScaler.hpp), and optional `depthPrePass` eliminates PBR overdraw in dense scenes. With `debugOverlay` enabled (on by default in Debug builds, off in Release), press **F3** to toggle live CPU percentiles, per-pass `GL_TIME_ELAPSED` GPU timings, draw/shadow/batch/instance/triangle/cull counters ([FrameStats](include/render/FrameStats.hpp)), **Shift+F3** to cycle render scale (`100% → 85% → 75% → 50%`), and **F4** to cycle anti-aliasing (`OFF → MSAA 2X → MSAA 4X → FXAA`).
+Every `MaterialAsset` supports **6 texture channels** (with automatic fallback to scalar values or procedural synthesis):
 
-### Rendering performance and scene hierarchy
+| Channel | Field | Color Space | Notes |
+| --- | --- | --- | --- |
+| Base Color + Alpha | `customAlbedo` | sRGB (`GL_SRGB8_ALPHA8`) | Alpha drives `AlphaMode::Mask` and `AlphaMode::Blend` |
+| Normal Map | `customNormal` | Linear (`GL_RGBA8`) | Tangent-space via screen-space cotangent TBN (`normalStrength`) |
+| Height Map | `customHeight` | Linear (`GL_RGBA8`) | 8-layer Steep Parallax Occlusion Mapping (`heightScale`) |
+| Roughness / M-R | `customRoughness` | Linear (`GL_RGBA8`) | Set `metallicRoughnessPacked = true` for glTF-style packed G/B |
+| Ambient Occlusion | `customAo` | Linear (`GL_RGBA8`) | Modulates diffuse & specular IBL (`aoStrength`) |
+| Emissive Map | `customEmissive` | sRGB (`GL_SRGB8_ALPHA8`) | Multiplied by `emissiveColor`, feeds HDR bloom |
 
-- **Culling & LOD:** [Frustum](include/render/Frustum.hpp) extracts exact 6-plane camera frustums from `Projection` and culls terrain chunks (AABB), regular entities (tight mesh bounding spheres), and 64-instance `InstancedMeshComponent` clusters across main, planar-reflection, and local-probe passes. `GL_CULL_FACE` (`GL_BACK`, `GL_CCW`) culls back faces by default (respecting `doubleSided` and negative-scale winding flips), and `MeshComponent` supports distance culling and ascending distance `lods`.
-- **Batching, indexed meshes & UBOs:** `Renderer` performs single-pass frame extraction, automatically batches entities sharing `(mesh, material)` into GPU instanced draws (`glDrawElementsInstanced` / `glDrawArraysInstanced`) via an orphaned streaming instance VBO, welds duplicate vertices into element index buffers (`GpuMesh::uploadWelded`), uploads all per-pass camera/sun/cascade/light globals in one `std140` Uniform Buffer Object with pre-resolved uniform locations, sorts opaque batches front-to-back, and draws the sky last at `z = 1.0` (`GL_LEQUAL`) for Early-Z sky rejection.
-- **Performance baselines:** See [docs/perf/baseline-A.md](docs/perf/baseline-A.md), [docs/perf/baseline-BE.md](docs/perf/baseline-BE.md), and [docs/perf/baseline-v0.3-M1.md](docs/perf/baseline-v0.3-M1.md) (Apple M4: 5,000 regular PBR entities in 7 draw calls at `3.13–3.32 ms`, 20,000 instanced forest props in 9 draw calls at `4.19 ms`, and 200 animated 7-part hierarchical rigs in 8 draw calls at `2.75 ms`).
+#### Built-in Material Presets & Transparency Modes
 
-### Materials, textures, asset import and skeletal animation
+```cpp
+// Procedural opaque PBR surfaces (with proceduralRelief normal/height synthesis)
+auto stone = MaterialAsset::stone({0.72, 0.70, 0.66});
+auto metal = MaterialAsset::metal({0.88, 0.84, 0.76}, /*roughness=*/0.18f);
+auto water = MaterialAsset::water({0.10, 0.30, 0.40}); // Enables planar reflections
 
-- **6-channel PBR surface shading:** `LightingShaders` evaluates Cook-Torrance GGX specular + metallic response alongside linear diffuse lighting, screen-space cotangent TBN normal mapping (`customNormal` + `normalStrength`), 8-layer Steep Parallax Occlusion Mapping (`customHeight` + `heightScale`), packed metallic-roughness (`metallicRoughnessPacked`), material ambient occlusion (`customAo` + `aoStrength`), and HDR emissive maps (`customEmissive` + `emissiveColor`) feeding half-resolution bloom. Existing scenes without a `MaterialAsset` keep rendering via `MeshComponent::tint` and `emission`.
-- **Textures & procedural relief:** [TextureCache](include/render/TextureCache.hpp) uploads Base Color and Emissive maps as `GL_SRGB8_ALPHA8` and Normal, Height, Roughness, and AO maps as linear `GL_RGBA8`, generates mipmaps, enables anisotropic filtering when supported, and automatically prunes unreferenced custom `TextureImage` payloads. Built-in procedural presets (`Stone`, `DirtRoad`, `Grass`, `CliffRock`) synthesize matching Sobel tangent-space normal and height maps (`proceduralRelief = true`) with Whiteout triplanar normal blending. [TextureLoader](include/assets/TextureLoader.hpp) decodes PNG, JPG, TGA, BMP, GIF, and PSD files from disk or memory via a privately vendored decoder.
-- **3D model import & GPU skinning:** [ModelLoader](include/assets/ModelLoader.hpp) imports Wavefront `.obj` + `.mtl` and glTF 2.0 (`.glb` / `.gltf`) meshes, UVs, PBR materials, node hierarchies, skeletons (up to 128 bones), and keyframe animations (`STEP`/`LINEAR`/`CUBICSPLINE`). [AssetCache](include/assets/AssetCache.hpp) deduplicates repeated file loads so multiple spawned instances share one UV-welded [GpuMesh](include/render/GpuMesh.hpp) and automatically batch via GPU instancing. [AnimationPlayer](include/scene/AnimationPlayer.hpp) drives node & skeletal animations with smooth SLERP cross-fading and `findNode(name)` bone-attachment lookups; `Renderer` uploads per-frame interpolated bone palettes to `BoneBlock` (UBO binding `1`) for GPU skinning in both color and shadow passes.
-- **Reflections:** [SkyProbe](include/render/SkyProbe.hpp) renders a `64×64` mipmapped HDR cubemap from the procedural sky shader for roughness-filtered environment reflections (`lighting.environmentReflections`). Scenes can opt into **local reflection probes** by attaching [ReflectionProbeComponent](include/scene/ReflectionProbeComponent.hpp) (captured on demand when `dirty = true`), and **planar water reflections** by assigning `MaterialAsset::water()` (`planarReflection = true`, half-resolution reflected pass with `GL_CLIP_DISTANCE0` and configurable `lighting.planarReflectionInterval`).
+// Alpha-cutout foliage / ironwork lattice (casts perforated shadows!)
+auto foliage = std::make_shared<MaterialAsset>();
+foliage->customAlbedo = cache.texture("Assets/vine_rgba.png", /*srgb=*/true).value;
+foliage->alphaMode = AlphaMode::Mask;
+foliage->alphaCutoff = 0.45f;
 
-### Lighting, transparency, particles and atmosphere
+// Back-to-front sorted translucent glass (with Fresnel grazing sky reflections)
+auto rubyGlass = MaterialAsset::glass({0.95, 0.16, 0.22}, /*opacity=*/0.42f, /*roughness=*/0.08f);
 
-[Before](docs/lighting/before.png) and [after](docs/lighting/after.png) show the same camera, sun direction and geometry. Mesh colors and tints are authored in sRGB; the renderer decodes them, shades in linear HDR, and encodes once for display.
+// Additive HDR hologram (never clips behind glass; glows into bloom)
+auto hologram = MaterialAsset::hologram({0.15, 0.92, 1.0}, /*emission=*/2.6f, /*opacity=*/0.45f);
+```
 
-- **Sun, local lights & shadows:** Set `lighting.ambient` for upward-facing sky fill and `lighting.groundFill` for downward-facing surfaces. `horizonColor` also supplies the distant fog color, `zenithColor` sets the upper sky, and `fogDistanceScale` scales its reach. Set `lighting.sunDirection` pointing **toward** the sun. Configure `lighting.shadowResolution` (default `1024`), `lighting.shadowRange` (default `48`), and `lighting.shadowCascades` (`1` for compact top-down scenes, or `2` stabilized cascades with `shadowNearRange` for first-person scenes). Casters outside each cascade's light volume are culled automatically. Attach [PointLightComponent](include/scene/PointLightComponent.hpp) for omnidirectional lights or `PointLightComponent::spot(...)` for directional spotlights (top eight view-ranked lights bound per frame). Configure `lighting.post` ([PostSettings](include/render/PostSettings.hpp)) for exposure, tone mapping, bloom, SSAO, and color grading. [Scene lighting](include/scene/SceneLighting.hpp)
-- **Transparency pipeline:** Materials support `AlphaMode::Opaque`, `AlphaMode::Mask` (alpha-tested cutouts with perforated shadows in the depth pass), and `AlphaMode::Blend` (`BlendStyle::Alpha` with Fresnel grazing glass reflections via `MaterialAsset::glass()` and `BlendStyle::Additive` glowing fields via `MaterialAsset::hologram()`). `Renderer` executes a 6-stage pipeline (`Shadow` -> `DepthPrePass` -> `Opaque+Mask PBR` -> `Dynamic Sky` -> `Back-to-Front Sorted Translucent PBR` -> `GPU-Instanced HDR Particles & 3D Ribbon Trails`).
-- **HDR particles & 3D ribbon trails:** [ParticleEmitterComponent](include/scene/ParticleEmitterComponent.hpp) simulates deterministic `Point`/`Sphere`/`Box`/`Cone` emitters with continuous rates, `emitBurst()`, drag/gravity, optional floor bouncing, color/size/opacity/HDR-emission curves, and 6 presets (`fire`, `smoke`, `sparks`, `fireflies`, `rain`, `magicAura`). [TextureCache](include/render/TextureCache.hpp) synthesizes mipmapped procedural sprites (`SoftGlow`, `SmokePuff`, `Spark`, `Ring`), and `Renderer` batches thousands of camera-facing or velocity-stretched billboards into minimal instanced draws feeding HDR bloom. [TrailComponent](include/scene/TrailComponent.hpp) samples moving entities into camera-facing tapered HDR ribbon strips.
-- **Dynamic atmospheric sky & height fog:** The sky shader adds Rayleigh/Mie horizon & sunset scattering, optional scrolling FBM sky clouds (`cloudCoverage`, `cloudSpeed`), twilight/night starfield & moon (`nightStars`), and seamless horizon integration with closed-form analytic exponential height fog (`heightFogDensity`, `heightFogBase`, `heightFogFalloff`, `heightFogColor`, `heightFogSunInscatter`), synced into `SkyProbe` for matching metallic/glass reflections. [TimeOfDay](include/scene/TimeOfDay.hpp) and `TimeOfDayController` smoothly interpolate 24-hour dawn/noon/sunset/midnight palettes.
+### 4. Importing 3D Models, Textures & Skeletal Animations
 
-### Built-in audio engine
+Headers: [`ModelLoader.hpp`](include/assets/ModelLoader.hpp) · [`TextureLoader.hpp`](include/assets/TextureLoader.hpp) · [`AssetCache.hpp`](include/assets/AssetCache.hpp) · [`AssetPaths.hpp`](include/assets/AssetPaths.hpp) · [`AnimationPlayer.hpp`](include/scene/AnimationPlayer.hpp)
 
-- **100% in-house C++20 DSP (`StartaCore`):** [AudioMixer](include/audio/AudioMixer.hpp) runs a real-time 64-voice 48 kHz float32 stereo mixer with zero allocations inside `renderFrames()`, lock-free SPSC command & clip-retirement queues, 4-point Hermite fractional-phase resampling, click-free micro-ramping, smart voice stealing, 5 mixing buses (`Master`, `Sfx`, `Music`, `Ambience`, `Ui`), per-voice Biquad filters, an 8-comb/4-allpass algorithmic [StereoReverb](include/audio/AudioDsp.hpp) (`None`, `Room`, `Hall`, `Cave`, `Outdoor`), and a Master soft-knee limiter.
-- **3D spatialization & scene integration:** [SceneAudio](include/scene/SceneAudio.hpp) (`scene.audio`) and [AudioSourceComponent](include/scene/AudioSourceComponent.hpp) automatically follow `Scene::rig.camera` and entity `WorldTransform` hierarchies with constant-power stereo panning, `InverseClamped`/`Linear`/`Exponential` distance attenuation, rear-hemisphere & distance air-absorption rolloff, Doppler pitch shifting, smooth music cross-fading, and automatic voice fade-out on entity destruction.
-- **Zero-dependency WAV decoding & synthesis:** [AudioLoader](include/audio/AudioLoader.hpp) decodes 8/16/24/32-bit PCM and 32-bit float `.wav` files (mono/stereo, arbitrary sample rates), and [SoundSynth](include/audio/SoundSynth.hpp) generates tones, sweeps, harmonic chimes, impacts, and seamless stereo ambience beds directly in C++20. [AudioDevice](include/audio/AudioDevice.hpp) streams `AudioMixer::renderFrames()` directly to native CoreAudio (macOS), WASAPI (Windows), or ALSA (Linux) and reports active voices, peak dBFS, and DSP time in the `F3` overlay.
+Use `AssetPaths::resourceRoot(argv[0])` to locate assets cleanly inside both loose directories and macOS `.app/Contents/Resources` bundles, and `AssetCache` so repeated spawns share one GPU mesh and auto-instance automatically:
 
-### Procedural worlds
+```cpp
+AssetCache cache;
+auto root = AssetPaths::resourceRoot(argv[0]);
 
-Call `enableWorld(seeds, radius, budget)` from `build()` to attach a streamed world. The radius is measured in chunks and the budget controls generation work. The generator blends biomes, shapes terrain, carves caves, places structures and scatters flora. Seed routing keeps layer randomness independent. Advance time with `procedural->nextEpoch()`. For an authored level, build the environment with scene entities. [Procedural world](include/scene/ProceduralWorld.hpp) · [World streamer](include/world/ChunkStreamer.hpp)
+if (auto res = cache.model(AssetPaths::resolve(root, "Assets/hero.glb"))) {
+    Entity& hero = res.value->spawnInto(*this, "Hero", {0, 0, -4});
 
-## Build and test the engine itself
+    // Drive glTF skeletal or node animations with smooth SLERP cross-fading
+    if (auto* anim = hero.getBehavior<AnimationPlayer>()) {
+        anim->play("Run", /*loop=*/true, /*blendSeconds=*/0.2);
 
-From **Starta Engine Core**, use a separate build directory. As a top-level project, it builds the two static libraries and enables the headless suites.
+        // Attach a weapon, lantern, or ribbon trail directly to any skeleton bone
+        if (Entity* hand = anim->findNode("Hand_R")) {
+            auto& sword = spawn("Sword", {0, 0, 0});
+            sword.setParent(hand->id);
+        }
+    }
+}
+```
+
+Supported formats:
+- **Models:** Wavefront `.obj` + `.mtl` (vertices, normals, UVs, smoothing groups `s 1`/`s off`, diffuse/normal/bump/roughness/emissive maps, `d`/`Tr` transparency) and glTF 2.0 `.glb` / `.gltf` (PBR materials, `alphaMode`/`alphaCutoff`, node trees, up to 128-bone skins, animation clips).
+- **Textures:** `.png`, `.jpg`, `.tga`, `.bmp`, `.gif`, `.psd` (`TextureLoader::loadAlbedo` for sRGB, `TextureLoader::loadLinear` for normal/height/roughness/AO).
+
+### 5. Lighting, Shadows, Reflections & Post-Processing
+
+Headers: [`SceneLighting.hpp`](include/scene/SceneLighting.hpp) · [`PointLightComponent.hpp`](include/scene/PointLightComponent.hpp) · [`ReflectionProbeComponent.hpp`](include/scene/ReflectionProbeComponent.hpp) · [`PostSettings.hpp`](include/render/PostSettings.hpp)
+
+- `lighting.sunDirection` points **toward** the sun.
+- Set `lighting.shadowCascades = 2` (with `shadowResolution = 2048`, `shadowNearRange`, `shadowRange`) for sharp first-person shadows, or `1` for compact top-down scenes.
+- Attach `PointLightComponent{{r, g, b}, intensity, radius}` or `PointLightComponent::spot(...)` to any entity; the renderer automatically ranks local lights by screen influence and binds the top 8.
+- Attach `ReflectionProbeComponent` to capture a local `64×64` mipmapped HDR cubemap (set `dirty = true` to recapture after scene changes).
+- Configure `lighting.post` for `exposure`, `toneMap` (`Neutral`, `Aces`, `None`), `bloom` (`bloomThreshold`, `bloomIntensity`), `ambientOcclusion` (SSAO), and color grading (`saturation`, `colorGain`, `colorLift`).
+
+### 6. HDR Particles, 3D Ribbon Trails & Dynamic Atmosphere
+
+Headers: [`ParticleEmitterComponent.hpp`](include/scene/ParticleEmitterComponent.hpp) · [`TrailComponent.hpp`](include/scene/TrailComponent.hpp) · [`TimeOfDay.hpp`](include/scene/TimeOfDay.hpp)
+
+```cpp
+// 1. One-line HDR particle presets: fire, smoke, sparks, fireflies, rain, magicAura
+auto& torch = spawn("Torch", {3, 1.2, 0});
+torch.particles = ParticleEmitterComponent::fire(1.2f);
+
+// Instant bursts (e.g. explosions, impacts) with floor bounce & velocity stretching
+auto& burst = spawn("Sparks", {0, 2, 0});
+auto sp = ParticleEmitterComponent::sparks(500);
+sp.rate = 0.f;
+sp.bounceFloor = true;
+sp.floorY = 0.05;
+sp.stretchWithVelocity = true;
+burst.particles = sp;
+burst.particles->emitBurst(300);
+
+// 2. Camera-facing glowing 3D ribbon trail on any moving entity or animated bone
+auto& comet = spawn("Comet", {5, 3, 0});
+comet.trail.emplace();
+comet.trail->lifetime = 1.2f;
+comet.trail->colorStart = {0.35, 0.95, 1.0};
+comet.trail->colorEnd = {0.35, 0.18, 1.0};
+comet.trail->emission = 4.8f;
+
+// 3. Analytic exponential height fog + dynamic sky + 24h TimeOfDayController
+lighting.cloudCoverage = 0.45f;
+lighting.nightStars = true;
+lighting.heightFogDensity = 0.06f;
+lighting.heightFogBase = 0.0f;
+lighting.heightFogFalloff = 0.22f;
+spawn("Clock").attach<TimeOfDayController>(/*startHour=*/17.8, /*hoursPerMin=*/2.5);
+```
+
+### 7. Built-in 3D Audio Engine & DSP
+
+Headers: [`SceneAudio.hpp`](include/scene/SceneAudio.hpp) · [`AudioSourceComponent.hpp`](include/scene/AudioSourceComponent.hpp) · [`AudioLoader.hpp`](include/audio/AudioLoader.hpp) · [`SoundSynth.hpp`](include/audio/SoundSynth.hpp) · [`AudioMixer.hpp`](include/audio/AudioMixer.hpp)
+
+`Scene::audio` automatically tracks `Scene::rig.camera` as the 3D listener and synchronizes every `AudioSourceComponent` with its entity's `WorldTransform` (including Doppler velocity and automatic fade-out when an entity is destroyed):
+
+```cpp
+// Environment reverb & music cross-fade
+audio.setReverb(ReverbPreset::Cave);
+audio.playMusic(SoundSynth::ambienceBed(5.0f, 360.f, 82.4f, 0.16f), 0.4f, /*fadeSec=*/1.0f);
+
+// Load a .wav file (8/16/24/32-bit PCM or 32-bit float, any sample rate -> resampled to 48 kHz)
+auto footstep = AudioLoader::load("Assets/step.wav").value;
+audio.playAt(footstep, {4, 0, -2}, /*volume=*/0.8f);
+
+// Attach a looping 3D spatial source with Doppler and Biquad low-pass occlusion
+auto& drone = spawn("Drone", {0, 3, -8});
+AudioSourceComponent src;
+src.clip = SoundSynth::tone(180.f, 2.0f, WaveShape::Saw, {}, 0.35f);
+src.loop = true;
+src.playOnStart = true;
+src.dopplerFactor = 1.0f;
+src.lowPassCutoff = 1200.f; // Optional muffled/occluded low-pass filter
+drone.audioSource = src;
+```
+
+### 8. Physics, Picking, Cameras & Native HUD
+
+Headers: [`ColliderComponent.hpp`](include/scene/ColliderComponent.hpp) · [`RigidBodyComponent.hpp`](include/scene/RigidBodyComponent.hpp) · [`CharacterMotor.hpp`](include/game/CharacterMotor.hpp) · [`CameraRig.hpp`](include/render/CameraRig.hpp) · [`HudCanvas.hpp`](include/game/HudCanvas.hpp)
+
+- Attach `ColliderComponent` (`Shape::Box`, `Shape::Sphere`, `Shape::Capsule`) for static geometry, add `RigidBodyComponent` for dynamic simulation, or set `isTrigger = true` for overlap volumes.
+- Override `Behavior::onCollisionEnter` / `onTriggerEnter` to react to contacts.
+- Raycast from screen clicks accurately at any render scale or Retina DPI:
+  ```cpp
+  Ray ray = rig.screenToWorldRay(input.mouseX, input.mouseY, input.width, input.height);
+  if (auto hit = physics.raycast(*this, ray, 100.0)) {
+      // hit->point, hit->normal, hit->entity (nullptr when hitting streamed terrain)
+  }
+  ```
+- Draw crisp native-resolution overlays in `Scene::drawHud(HudCanvas&)` using `hud.rect(...)`, `hud.text(...)`, `hud.bar(...)`, and `hud.crosshair(...)`.
+
+### 9. Streamed Procedural Worlds
+
+Headers: [`ProceduralWorld.hpp`](include/scene/ProceduralWorld.hpp) · [`ChunkStreamer.hpp`](include/world/ChunkStreamer.hpp) · [`SeedRouter.hpp`](include/core/SeedRouter.hpp)
+
+Call `enableWorld(seeds, radiusChunks, budgetPerTick)` inside `Scene::build()` to stream deterministic multi-biome Marching Cubes terrain around the camera, complete with caves, structures, flora scatter, and colliders. Call `procedural->nextEpoch()` to evolve the world across temporal epochs.
+
+---
+
+## Render Pipeline & Performance
+
+`Renderer` executes a deterministic **6-stage scene pass** followed by linear HDR post-processing:
+
+```text
+1. Shadow Pass            (1-2 stabilized cascades, frustum-culled casters, AlphaMode::Mask perforated shadows)
+2. Depth Pre-Pass         (optional Z-only pre-pass when GraphicsSettings::depthPrePass = true)
+3. Opaque + Cutout PBR    (front-to-back sorted, auto-instanced, 6-channel PBR + 128-bone GPU skinning)
+4. Dynamic Sky            (drawn at z = 1.0 with GL_LEQUAL for Early-Z sky rejection over opaque pixels)
+5. Translucent PBR        (back-to-front sorted glass & additive holograms, depth-read / no depth-write)
+6. HDR Particles & Trails (GPU-instanced camera-facing / velocity-stretched billboards + 3D ribbon strips)
+7. PresentPass + HUD      (MSAA resolve -> SSAO -> Bloom -> Tone Map -> sRGB -> FXAA -> Upscale -> Native HUD)
+```
+
+### Key Optimization Architecture
+- **Uniform Buffer Objects:** Per-frame camera, lighting, cascade, local light, height fog, and sky parameters upload once in a 688-byte `std140` `FrameBlock` (UBO binding `0`), and skeletal palettes upload in an 8 KB `BoneBlock` (UBO binding `1`).
+- **Automatic & Explicit Instancing:** Entities sharing `(mesh, material)` merge automatically into orphaned streaming instance VBO draws (`glDrawElementsInstanced`), and `InstancedMeshComponent` clusters 10,000+ static props into 64-instance frustum-culled batches.
+- **Mesh Welding:** `GpuMesh::uploadWelded` deduplicates vertices (position, normal, color, UV, skin joints/weights) into indexed triangle buffers.
+- **Benchmarks:** Documented Apple M4 performance baselines live in [`docs/perf/baseline-A.md`](docs/perf/baseline-A.md), [`docs/perf/baseline-BE.md`](docs/perf/baseline-BE.md), and [`docs/perf/baseline-v0.3-M1.md`](docs/perf/baseline-v0.3-M1.md) (e.g., 5,000 regular PBR entities in 7 draw calls at `3.13 ms`; 20,000 instanced forest props in 9 draw calls at `4.19 ms`). Visual lighting comparisons live in [`docs/lighting/before.png`](docs/lighting/before.png) and [`docs/lighting/after.png`](docs/lighting/after.png).
+
+---
+
+## Building & Running Engine Tests
+
+When building `Starta Engine Core` as a top-level CMake project, headless regression suites are enabled automatically (`STARTA_BUILD_TESTS=ON`):
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S "Starta Engine Core" -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-| CTest suite | What it checks |
+### Headless CTest Suites (No GPU Required)
+
+| Suite | Coverage |
 | --- | --- |
-| StartaDeterminism | Seed isolation, repeatable generation, chunk seams, engine patterns and physics |
-| StartaSimulation | Movement, streaming and repeated simulation stress runs |
-| StartaScenes | Behavior lifecycle, multi-behavior entities, `O(1)` lookup, parent-child hierarchy (dirty-flag caching, cycle rejection, cascade destroy), `Quat`/`Mat4` math, `Animator`/`KeyframeTrack`, `TextureLoader` (sRGB/linear/swizzle/error handling), `ObjLoader` (`.obj`+`.mtl` including `d`/`Tr` transparency), `GltfLoader` (`.glb` embedded PBR, `alphaMode`/`alphaCutoff`, skeletons, animations), `AnimationPlayer` SLERP cross-fading & bone palette math, `AssetCache` deduplication/pruning, `ParticleEmitterComponent` determinism/bursts/bouncing/presets, `TrailComponent` sampling/expiry, `TimeOfDay`/`TimeOfDayController` 24h cycle, 6-plane `Frustum` culling, collision/trigger callbacks, raycasts, shared `Projection` round-trips, `FrameSize`/`GraphicsSettings` scaling, `FixedClock::alpha()` interpolation, `DynamicScaler` hysteresis, and streamed-scene disposal |
-| StartaAudio | Headless offline verification of built-in WAV (8/16/24/32-bit float) decoding, `SoundSynth`, `AssetCache::sound` pruning, 44.1→48 kHz Hermite resampling & pitch accuracy, 3D panning/attenuation/rear air-absorption, Doppler frequency shifts, Cave reverb tails, per-voice Biquad low-pass filtering, bus mute isolation, 64-voice stealing, Master soft limiter bounds, and `SceneAudio`/`AudioSourceComponent` entity lifecycle |
+| **`StartaDeterminism`** | Bit-exact seed isolation, repeatable terrain/biome/cave generation, chunk seam parity, physics stability, camera basis, fixed clock, and temporal replay |
+| **`StartaSimulation`** | Repeated multi-chunk movement, streaming/eviction budgets, physics impulses, and pool/queue bounds stress tests |
+| **`StartaScenes`** | Entity/behavior lifecycle, `O(1)` lookup, parent-child hierarchy caching & cascade destroy, `Quat`/`Mat4`, `Animator`, `TextureLoader` (sRGB/linear), `ObjLoader` (`.obj`/`.mtl` + `d`/`Tr`), `GltfLoader` (`.glb` PBR, `alphaMode`, skeletons, animations), `AnimationPlayer` SLERP cross-fading & bone matrices, `AssetCache`, `ParticleEmitterComponent` determinism/bursts/bounce/presets, `TrailComponent`, `TimeOfDay`, `Frustum`, raycasts, `Projection`/`FrameSize`/`DynamicScaler`, and streamed-scene disposal |
+| **`StartaAudio`** | Offline WAV (8/16/24/32-bit float) decoding, `SoundSynth`, `AssetCache::sound`, 44.1→48 kHz Hermite resampling, 3D panning/attenuation/air-absorption, Doppler shifts, Cave reverb tails, per-voice Biquad filtering, bus mute isolation, 64-voice stealing, Master soft limiter, and `SceneAudio`/`AudioSourceComponent` lifecycle |
 
-For libraries alone, configure with `-DSTARTA_BUILD_TESTS=OFF`. For a Visual Studio generator, build with `--config Release` and pass `-C Release` to CTest.
+### Optional Native GPU & Input Suites
 
-The optional GPU checks need a desktop with OpenGL support. With tests enabled, build `StartaGpuTests` explicitly and run it from the build directory. It verifies framebuffer pixels for shadows and moving lights, picking accuracy across `100/85/75/50%` scale and simulated 2× DPI, native HUD sharpness at 75% scale, 200-resize target churn, linear HDR grayscale sRGB ramp (1× and 4× MSAA), neutral tone mapping, MSAA/FXAA edge smoothing, deterministic procedural textures and PBR specular response, influence-ranked local lights and spotlights, half-resolution bloom, two-cascade flat-floor shadow stability, local reflection probes, planar water reflections, optional SSAO, frustum culling telemetry, auto-instancing & `InstancedMeshComponent`, back-face/double-sided/negative-scale culling, hierarchical child rendering, depth pre-pass parity, UV-mapped welded OBJ texture readback, auto-instanced imported UV meshes, tangent-space Normal Map shading, Steep Parallax Height Map UV shifts, Emissive Map + bloom halos, GPU skeletal skinning + bent cast shadows, Alpha-Cutout perforated shadows, back-to-front sorted translucent stained glass, 2,000 GPU-instanced HDR particles in 1 draw call + bloom, camera-facing 3D ribbon trails, analytic exponential height fog + dynamic sky/clouds/stars, driver-level cleanup of all GL objects, native CoreAudio 48 kHz device lifecycle, and a 90-frame `GameHost` smoke test. macOS also provides the optional `StartaMouseTests` and `StartaWindowKeysTests` targets for native input.
+Build and run `StartaGpuTests` explicitly on a desktop with an OpenGL 3.3 Core driver:
 
-## Source map
+```sh
+cmake --build build --target StartaGpuTests --parallel
+./build/StartaGpuTests
+```
 
-Public headers live under `include/` and their implementations under `src/`. The `scene/`, `assets/`, `audio/`, and `game/` directories contain reusable scene, model/texture loading, built-in 3D audio/DSP, and host APIs. The remaining modules are organized by responsibility: `render/`, `input/`, `physics/`, `player/`, `pcg/`, `mesh/`, `world/` and `core/`. Private vendored image decoding lives under `third_party/`. The `tests/` directory contains engine verification fixtures, and `docs/` holds visual lighting references (`docs/lighting/`) and Apple M4 performance baselines (`docs/perf/`).
+`StartaGpuTests` verifies framebuffer readbacks for shadows, moving lights, picking across `100/85/75/50%` scales & 2× DPI, native HUD sharpness, 200-resize churn, HDR/sRGB ramp, MSAA/FXAA, procedural PBR, bloom, 2-cascade shadows, reflection probes, planar water, SSAO, frustum culling, auto-instancing, culling/winding, depth pre-pass, UV-mapped OBJ, Normal/Parallax/Emissive maps, GPU skeletal skinning & skinned shadows, Alpha-Cutout perforated shadows, back-to-front sorted glass, 2,000 instanced HDR particles in 1 batch, 3D ribbon trails, analytic height fog & dynamic sky, **0 live GL objects after shutdown** (`glIs*` driver queries), native audio output lifecycle, and a 90-frame `GameHost` smoke test.
+
+On macOS, `StartaMouseTests` and `StartaWindowKeysTests` are also available as optional targets.
+
+---
+
+## Repository Layout
+
+```text
+Starta Engine Core/
+├── CMakeLists.txt           # StartaCore, StartaEngineLib, and test targets
+├── include/
+│   ├── assets/              # AssetCache, AssetPaths, ModelAsset, ModelLoader, TextureLoader
+│   ├── audio/               # AudioClip, AudioDevice, AudioDsp, AudioLoader, AudioMixer, SoundSynth
+│   ├── core/                # Math (Vec3/Quat/Mat4), FixedClock, WorldState, SeedRouter, EventQueue
+│   ├── game/                # GameHost, GameInput, CharacterMotor, HudCanvas, WindowSurface
+│   ├── input/               # GameWindowInput, RelativeMouse, MovementKeys, Command
+│   ├── mesh/                # PrimitiveFactory, MarchingCubes, ChunkMesher
+│   ├── pcg/                 # Biome/Terrain/Cave/Structure/Flora generators, Noise, TemporalEngine
+│   ├── physics/             # PhysicsEngine, CollisionWorld, RigidBody, Solver, Ray
+│   ├── player/              # FirstPersonController, PlayerState
+│   ├── render/              # Renderer, MaterialAsset, GraphicsSettings, PostSettings, Frustum, SkyProbe, ...
+│   ├── scene/               # Scene, Entity, Behavior, AnimationPlayer, ParticleEmitter, Trail, TimeOfDay, ...
+│   └── world/               # ChunkStreamer
+├── src/                     # Implementations matching include/ (plus platform AudioDevice/Mouse/Surface)
+├── third_party/             # Privately vendored stb_image.h (internal only, never in public headers)
+├── tests/                   # Headless CTests + StartaGpuTests + macOS input suites
+└── docs/                    # Lighting comparisons (docs/lighting/) and Apple M4 benchmarks (docs/perf/)
+```
+
+---
 
 ## License
 
