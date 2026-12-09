@@ -11,6 +11,7 @@
 #include <set>
 #include <unordered_map>
 namespace starta {
+class UiContext;
 /// Owns entities, parent-child hierarchy, contact history, fixed clock and optional streamed terrain.
 class Scene {
     friend class Entity;
@@ -35,6 +36,8 @@ class Scene {
     virtual ~Scene();
     virtual void build() = 0;
     virtual void drawHud(HudCanvas &) const {}
+    /// Optional interactive immediate-mode UI hook (buttons, sliders, toggles, panels).
+    virtual void drawUi(UiContext &) {}
     WorldState terrain;
     PhysicsEngine physics{terrain};
     std::unique_ptr<ProceduralWorld> procedural;

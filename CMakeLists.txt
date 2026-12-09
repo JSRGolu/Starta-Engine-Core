@@ -38,7 +38,9 @@ target_sources(StartaCore PRIVATE
     src/assets/TextureLoader.cpp src/assets/ModelAsset.cpp src/assets/ObjLoader.cpp src/assets/GltfLoader.cpp
     src/audio/AudioLoader.cpp src/audio/SoundSynth.cpp src/audio/AudioMixer.cpp
     src/mesh/PrimitiveFactory.cpp
-    src/render/CameraRig.cpp src/game/HudCanvas.cpp src/game/CharacterMotor.cpp src/physics/Raycast.cpp)
+    src/render/CameraRig.cpp src/game/HudCanvas.cpp src/game/UiContext.cpp
+    src/game/SettingsMenu.cpp src/game/SettingsCodec.cpp src/input/InputMap.cpp
+    src/game/CharacterMotor.cpp src/physics/Raycast.cpp)
 target_compile_features(StartaCore PUBLIC cxx_std_20)
 target_include_directories(StartaCore PUBLIC include PRIVATE third_party)
 target_link_libraries(StartaCore PUBLIC Threads::Threads)

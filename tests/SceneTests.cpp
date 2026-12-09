@@ -1,6 +1,10 @@
 #include "assets/AssetCache.hpp"
 #include "assets/ModelLoader.hpp"
 #include "assets/TextureLoader.hpp"
+#include "game/SettingsCodec.hpp"
+#include "game/SettingsMenu.hpp"
+#include "game/UiContext.hpp"
+#include "input/InputMap.hpp"
 #include "mesh/PrimitiveFactory.hpp"
 #include "render/DynamicScaler.hpp"
 #include "render/Frustum.hpp"
@@ -661,6 +665,188 @@ void milestone3TransparencyParticlesAtmosphere() {
     check(midnight.sunDirection.y < -0.5 && midnight.sunIntensity < 0.05f && midnight.nightStars,
           "TimeOfDay midnight dark sun and starfield enabled");
 }
+
+void milestone4UiInputAndSettings() {
+    // 1. HudCanvas measurement & clipping commands
+    check(HudCanvas::measureTextWidth("Hello", 2.f) == 58.f, "HudCanvas measureTextWidth exact");
+    check(HudCanvas::measureTextHeight(2.f) == 14.f, "HudCanvas measureTextHeight exact");
+
+    // 2. InputMap defaults, rebinding, serialization, conflict detection
+    InputMap map = InputMap::defaults();
+    check(map.find("Jump") && map.find("Jump")->primary == InputBinding{KeyCode::Space},
+          "InputMap defaults Jump -> Space");
+    map.bind("Dash", KeyCode::Q, GamepadButton::East);
+    check(map.findConflict(KeyCode::Q) == "Dash", "InputMap conflict detection");
+    map.rebind("Dash", 0, MouseButton::Right);
+    check(map.find("Dash")->primary == InputBinding{MouseButton::Right}, "InputMap rebind mouse");
+    check(InputBinding::parse(InputBinding{MouseButton::Right}.serialize()) ==
+              InputBinding{MouseButton::Right},
+          "InputBinding serialize/parse roundtrip mouse");
+    check(InputBinding::parse(InputBinding{GamepadButton::South}.serialize()) ==
+              InputBinding{GamepadButton::South},
+          "InputBinding serialize/parse roundtrip gamepad");
+
+    // 3. Radial deadzone & trigger calibration
+    auto z = applyRadialDeadzone(0.08, 0.08, 0.15f);
+    check(z.x == 0.0 && z.y == 0.0, "Radial deadzone suppresses noise inside radius");
+    auto diag = applyRadialDeadzone(0.70710678, 0.70710678, 0.20f);
+    check(std::abs(diag.x - diag.y) < 1e-6 && std::hypot(diag.x, diag.y) > 0.99,
+          "Radial deadzone preserves isotropic full diagonal");
+    TriggerCalibrator hidTrig;
+    check(std::abs(hidTrig.normalize(-100.f)) < 1e-5f, "HID trigger resting at -100 normalizes to 0");
+    check(std::abs(hidTrig.normalize(0.f) - 0.5f) < 1e-5f, "HID trigger halfway normalizes to 0.5");
+    check(std::abs(hidTrig.normalize(100.f) - 1.f) < 1e-5f, "HID trigger full normalizes to 1.0");
+    TriggerCalibrator xinputTrig;
+    check(std::abs(xinputTrig.normalize(0.f)) < 1e-5f &&
+              std::abs(xinputTrig.normalize(100.f) - 1.f) < 1e-5f,
+          "XInput trigger 0..100 normalizes cleanly");
+
+    // 4. Immediate-mode UiContext: button release-inside vs drag-out, toggle, slider drag, capture
+    UiContext ui;
+    HudCanvas canvas;
+    bool flag = false;
+    float speed = 0.5f;
+    int clicks = 0;
+    int modeIdx = 0;
+    constexpr std::array<std::string_view, 3> opts{"Low", "Med", "High"};
+
+    auto runUi = [&](UiInput in) {
+        canvas.items.clear();
+        ui.beginFrame(canvas, in);
+        if (ui.buttonAt("btn", {20, 20, 120, 30}, "Click"))
+            ++clicks;
+        ui.toggleAt("tog", {20, 60, 160, 28}, "Bloom", flag);
+        ui.sliderAt("sld", {20, 100, 200, 34}, "Speed", speed, 0.f, 2.f);
+        ui.cycleAt("cyc", {20, 145, 220, 28}, "Quality", modeIdx, opts);
+        ui.endFrame();
+    };
+    // Press inside button, release inside -> triggers once
+    runUi({60, 35, true, true, false});
+    check(clicks == 0 && ui.wantCaptureMouse(), "Button does not fire on press alone and captures mouse");
+    runUi({60, 35, false, false, true});
+    check(clicks == 1, "Button triggers cleanly on click-release inside bounds");
+    // Press inside button, drag outside before release -> cancels
+    runUi({60, 35, true, true, false});
+    runUi({300, 300, false, false, true});
+    check(clicks == 1, "Button cancels when released outside bounds");
+    // Toggle flip
+    runUi({80, 74, true, true, false});
+    runUi({80, 74, false, false, true});
+    check(flag, "Toggle flips boolean on click");
+    // Slider drag continues even with vertical drift outside slider bounds
+    runUi({20, 120, true, true, false});
+    runUi({170, 260, true, false, false}); // 75% across [20..220] -> 1.5
+    check(std::abs(speed - 1.5f) < 0.05f, "Slider tracks horizontal drag despite vertical drift");
+    runUi({170, 260, false, false, true});
+    // Cycle forward
+    runUi({225, 159, true, true, false});
+    runUi({225, 159, false, false, true});
+    check(modeIdx == 1, "Cycle advances option index");
+    check(ui.wantsMouseAt(60, 35) && !ui.wantsMouseAt(500, 500),
+          "wantsMouseAt accurately distinguishes UI bounds vs world");
+
+    // 5. SettingsMenu & SettingsCodec roundtrip + corrupt-line resilience
+    GraphicsSettings gfx;
+    gfx.renderScale = 0.75f;
+    gfx.antialiasing = Antialiasing::Msaa4;
+    gfx.vsync = false;
+    gfx.frameCap = 120;
+    gfx.depthPrePass = true;
+    SettingsAudioState aud;
+    aud.volumes[0] = 0.8f;
+    aud.muted[2] = true;
+    aud.reverb = ReverbPreset::Hall;
+    map.mouseSensitivity = 1.75f;
+    map.invertLookY = true;
+    map.gamepadDeadzone = 0.22f;
+
+    std::string cfg = SettingsCodec::serialize(gfx, aud, map) + "\n# comment\ngarbage_line_no_eq\n";
+    GraphicsSettings gfx2;
+    SettingsAudioState aud2;
+    InputMap map2 = InputMap::defaults();
+    check(SettingsCodec::parse(cfg, gfx2, aud2, map2), "SettingsCodec parses serialized config");
+    check(std::abs(gfx2.renderScale - 0.75f) < 1e-4f && gfx2.antialiasing == Antialiasing::Msaa4 &&
+              !gfx2.vsync && gfx2.frameCap == 120 && gfx2.depthPrePass,
+          "SettingsCodec roundtrips GraphicsSettings");
+    check(std::abs(aud2.volumes[0] - 0.8f) < 1e-4f && aud2.muted[2] &&
+              aud2.reverb == ReverbPreset::Hall,
+          "SettingsCodec roundtrips Audio settings");
+    check(std::abs(map2.mouseSensitivity - 1.75f) < 1e-4f && map2.invertLookY &&
+              std::abs(map2.gamepadDeadzone - 0.22f) < 1e-4f &&
+              map2.find("Dash") && map2.find("Dash")->primary == InputBinding{MouseButton::Right},
+          "SettingsCodec roundtrips Controls and custom InputMap bindings");
+
+    // Headless SettingsMenu draw + key-rebind capture + strict 0-overlap / 0-clip layout audit
+    SettingsMenu menu;
+    menu.open = true;
+    check(!menu.pauseSimulation, "SettingsMenu keeps world running live behind overlay by default");
+    menu.listeningAction = "Jump";
+    menu.listeningSlot = 0;
+    check(menu.applyCapturedBinding(map2, KeyCode::F) && !menu.isListening() &&
+              map2.find("Jump")->primary == InputBinding{KeyCode::F},
+          "SettingsMenu applies captured key rebind cleanly");
+
+    auto assertNoTextOverlapsOrClips = [&](const HudCanvas &c) {
+        struct Box { float x0, y0, x1, y1; };
+        std::vector<Box> boxes;
+        std::vector<Box> clips;
+        for (const auto &it : c.items) {
+            if (it.kind == HudItemKind::PushClip) {
+                Box cl{it.x, it.y, it.x + it.w, it.y + it.h};
+                if (!clips.empty()) {
+                    cl.x0 = std::max(cl.x0, clips.back().x0);
+                    cl.y0 = std::max(cl.y0, clips.back().y0);
+                    cl.x1 = std::min(cl.x1, clips.back().x1);
+                    cl.y1 = std::min(cl.y1, clips.back().y1);
+                }
+                clips.push_back(cl);
+            } else if (it.kind == HudItemKind::PopClip) {
+                if (!clips.empty())
+                    clips.pop_back();
+            } else if (it.kind == HudItemKind::Text && !it.label.empty()) {
+                float tw = HudCanvas::measureTextWidth(it.label, it.scale);
+                float th = 8.f * it.scale;
+                Box tb{it.x, it.y, it.x + tw, it.y + th};
+                if (!clips.empty()) {
+                    const auto &cl = clips.back();
+                    check(tb.x0 >= cl.x0 - 1.f && tb.x1 <= cl.x1 + 1.f &&
+                              tb.y0 >= cl.y0 - 1.f && tb.y1 <= cl.y1 + 1.f,
+                          "UI text clipped outside its panel bounds");
+                }
+                boxes.push_back(tb);
+            }
+        }
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            for (size_t j = i + 1; j < boxes.size(); ++j) {
+                const auto &a = boxes[i], &b = boxes[j];
+                bool overlaps = a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+                check(!overlaps, "UI text bounding boxes must never overlap");
+            }
+        }
+    };
+
+    std::optional<float> chosenScale = 1.f;
+    Antialiasing chosenAa = Antialiasing::Off;
+    bool statsOverlay = false;
+    SceneLighting lighting;
+    lighting.shadows = true;
+    lighting.post.bloom = true;
+    lighting.post.ambientOcclusion = true;
+    gfx2.dynamicResolution = true;
+    gfx2.vsync = false;
+    gfx2.settingsPath = "starta.cfg";
+    for (int tab = 0; tab < 4; ++tab) {
+        menu.activeTab = tab;
+        canvas.items.clear();
+        ui.beginFrame(canvas, {590, 370, false, false, false, 0.f, false, false, false, false, false,
+                               1280.f, 760.f});
+        menu.draw(ui, gfx2, chosenScale, chosenAa, statsOverlay, lighting, aud2, map2, true,
+                  "Test Pad");
+        ui.endFrame();
+        check(canvas.items.size() > 15, "SettingsMenu emits rich UI items for all 4 tabs");
+        assertNoTextOverlapsOrClips(canvas);
+    }
+}
 } // namespace
 int main() {
     try {
@@ -669,8 +855,10 @@ int main() {
         streamedScene();
         milestone2AssetsAndAnimation();
         milestone3TransparencyParticlesAtmosphere();
+        milestone4UiInputAndSettings();
         std::cout << "PASS scene lifecycle, contacts, camera, raycasts, stream disposal, "
-                     "v0.3 M2 asset loaders/skinning, and v0.3 M3 transparency/particles/trails/ToD\n";
+                     "v0.3 M2 asset loaders/skinning, v0.3 M3 transparency/particles/trails/ToD, "
+                     "and v0.3 M4 UI/InputMap/Gamepad/Settings\n";
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';
         return 1;

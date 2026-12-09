@@ -2,6 +2,8 @@
 #include "audio/AudioDevice.hpp"
 #include "audio/SoundSynth.hpp"
 #include "game/GameHost.hpp"
+#include "game/SettingsMenu.hpp"
+#include "game/UiContext.hpp"
 #include "mesh/PrimitiveFactory.hpp"
 #include "render/FrameStats.hpp"
 #include "render/HudOverlay.hpp"
@@ -1222,6 +1224,102 @@ f 1/1/1 4/4/1 3/3/1 2/2/1
                  "translucent glass, 2,000 instanced HDR particles + bloom, 3D ribbon trail, "
                  "analytic height fog & dynamic sky\n";
 }
+void milestone4Checks(GlFunctions &gl) {
+    HudOverlay hud(gl);
+    gl.BindFramebuffer(DrawFramebuffer, 0);
+    gl.BindFramebuffer(ReadFramebuffer, 0);
+
+    // 1. Translucent HUD panel alpha blending over pure red backdrop
+    {
+        FrameSize fs = FrameSize::make({320, 240}, {320, 240}, 1.f);
+        glClearColor(1.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        HudCanvas c;
+        c.rect(40, 40, 120, 80, {0, 0, 1}, 0.5f);
+        hud.draw(c, fs);
+        std::array<GLubyte, 4> px{};
+        glReadPixels(100, 240 - 80, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        if (px[0] < 100 || px[0] > 155 || px[2] < 100 || px[2] > 155 || px[1] > 10)
+            throw std::runtime_error("M4 translucent HUD panel did not alpha-blend cleanly");
+    }
+
+    // 2. Full printable ASCII (lowercase + descenders + punctuation) & UI icons
+    {
+        FrameSize fs = FrameSize::make({320, 240}, {320, 240}, 1.f);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        HudCanvas c;
+        c.text(10, 20, "gy[a-z]{100%}", 2.f, {1, 1, 1}, 1.f);
+        c.icon(10, 60, UiIcon::Gear, 2.f, {1, 1, 0}, 1.f);
+        hud.draw(c, fs);
+        std::vector<GLubyte> img(320 * 240 * 4);
+        glReadPixels(0, 0, 320, 240, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+        int whitePx = 0, yellowPx = 0;
+        for (size_t i = 0; i < img.size(); i += 4) {
+            if (img[i] > 240 && img[i + 1] > 240 && img[i + 2] > 240)
+                ++whitePx;
+            else if (img[i] > 240 && img[i + 1] > 240 && img[i + 2] < 20)
+                ++yellowPx;
+        }
+        if (whitePx < 150 || yellowPx < 20)
+            throw std::runtime_error("M4 full-ASCII lowercase/punctuation or icon missing");
+    }
+
+    // 3. SDF rounded bordered panel & Retina 2x scissor clipping readback
+    {
+        // Simulated 2x Retina: window 160x120 -> drawable 320x240
+        FrameSize fs2x = FrameSize::make({160, 120}, {320, 240}, 0.75f);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        HudCanvas c;
+        c.roundedRect(10, 10, 60, 40, {0, 1, 0}, 1.f, 12.f, 2.f, {1, 1, 1}, 1.f);
+        c.pushClip(80, 10, 40, 40);
+        c.rect(70, 0, 80, 80, {1, 0, 0}, 1.f); // Must be clipped strictly to [80..120] x [10..50]
+        c.popClip();
+        hud.draw(c, fs2x);
+        auto readAt = [&](int wx, int wy) {
+            int dx = int(std::lround(wx * 2.0));
+            int dy = 240 - 1 - int(std::lround(wy * 2.0));
+            std::array<GLubyte, 4> px{};
+            glReadPixels(dx, dy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            return px;
+        };
+        auto cornerOut = readAt(11, 11);  // Outside 12px rounded corner -> black
+        auto centerIn = readAt(40, 30);   // Inside rounded panel -> green
+        auto clipIn = readAt(100, 30);    // Inside clip rect -> red
+        auto clipOut = readAt(75, 30);    // Left of clip rect -> black
+        if (cornerOut[1] > 10 || centerIn[1] < 200)
+            throw std::runtime_error("M4 SDF rounded panel corner/interior readback failed");
+        if (clipIn[0] < 200 || clipOut[0] > 10)
+            throw std::runtime_error("M4 Retina 2x scissor clipping leaked outside clip bounds");
+    }
+
+    // 4. Interactive SettingsMenu click-to-toggle rendered on GPU without GL errors
+    {
+        FrameSize fs = FrameSize::make({320, 240}, {320, 240}, 1.f);
+        UiContext ui;
+        SettingsMenu menu;
+        menu.open = true;
+        GraphicsSettings gfx;
+        std::optional<float> scale = 1.f;
+        Antialiasing aa = Antialiasing::Off;
+        bool stats = false;
+        SceneLighting lighting;
+        SettingsAudioState aud;
+        InputMap map = InputMap::defaults();
+        HudCanvas c;
+        ui.beginFrame(c, {160, 120, false, false, false, 0.f, false, false, false, false, false,
+                          320.f, 240.f});
+        menu.draw(ui, gfx, scale, aa, stats, lighting, aud, map, false, {});
+        ui.endFrame();
+        hud.draw(c, fs);
+    }
+
+    if (glGetError() != GL_NO_ERROR)
+        throw std::runtime_error("OpenGL error during v0.3 Milestone 4 checks");
+    std::cout << "PASS v0.3 Milestone 4 checks: translucent HUD alpha blend, full ASCII + icons, "
+                 "SDF rounded panels, Retina 2x scissor clip, and live SettingsMenu draw\n";
+}
 void lightingChecks(GlFunctions &gl) {
     struct Stage : Scene {void build() override {}} stage;
     Renderer renderer(gl);
@@ -1319,6 +1417,7 @@ int main() {
         milestone1Checks(gl);
         milestone2Checks(gl);
         milestone3Checks(gl);
+        milestone4Checks(gl);
         WorldState world;
         TemporalEngine time;
         {

@@ -2,7 +2,7 @@
 
 **Starta Engine Core** is a self-contained, reusable **C++20** 3D game and application engine for desktop platforms (**macOS**, **Windows**, and **Linux**). Embed it into any project via CMake, link a single static library target, and author your scenes, behaviors, assets, and executable cleanly outside the engine tree.
 
-Starta provides a fixed-timestep scene runtime, 6-stage linear HDR PBR renderer (OpenGL 3.3 Core), transparency pipeline, GPU-instanced HDR particle system, 3D ribbon trails, dynamic 24-hour atmosphere & height fog, `.obj`/`.mtl` and glTF 2.0 (`.glb`/`.gltf`) model & skeletal animation importing, a 100% in-house 3D spatial audio & DSP engine (CoreAudio / WASAPI / ALSA), physics & raycasting, and streamed procedural terrain.
+Starta provides a fixed-timestep scene runtime, 6-stage linear HDR PBR renderer (OpenGL 3.3 Core), transparency pipeline, GPU-instanced HDR particle system, 3D ribbon trails, dynamic 24-hour atmosphere & height fog, translucent full-ASCII immediate-mode UI (`HudCanvas` / `UiContext`) with a built-in live 4-tab Settings menu, rebindable keyboard/mouse/gamepad input (`InputMap`), `.obj`/`.mtl` and glTF 2.0 (`.glb`/`.gltf`) model & skeletal animation importing, a 100% in-house 3D spatial audio & DSP engine (CoreAudio / WASAPI / ALSA), physics & raycasting, and streamed procedural terrain.
 
 > **Note:** This engine is developed using generative AI.
 
@@ -66,6 +66,12 @@ Starta provides a fixed-timestep scene runtime, 6-stage linear HDR PBR renderer 
 ### Built-in 3D Audio Engine & DSP
 - **100% In-House C++20 DSP:** 64-voice **48 kHz** float32 stereo `AudioMixer` with lock-free SPSC queues, zero heap allocations on the audio thread, 4-point Hermite resampling, micro-ramp click suppression, smart voice stealing, 5 mixing buses (`Master`, `Sfx`, `Music`, `Ambience`, `Ui`), per-voice Biquad filters, 8-comb/4-allpass algorithmic `StereoReverb` (`Room`, `Hall`, `Cave`, `Outdoor`), and a Master soft-knee limiter.
 - **3D Spatialization & Synthesis:** Constant-power stereo panning, `InverseClamped` / `Linear` / `Exponential` attenuation, rear-hemisphere & distance air-absorption rolloff, Doppler pitch shifting, music cross-fading, zero-dependency `.wav` decoding (8/16/24/32-bit PCM & 32-bit float), procedural `SoundSynth`, and native CoreAudio / WASAPI / ALSA streaming.
+
+### UI, HUD, Input & Live Settings (v0.3 M4)
+- **Upgraded 2D UI Renderer (`HudOverlay`):** Single-batch OpenGL 3.3 Core shader with procedural 8 KB `GL_R8` (`GL_NEAREST`) **full printable ASCII** (`0x20`–`0x7E`, 95 glyphs with lowercase descenders) + 8 built-in UI icons, analytical **SDF rounded & bordered panels**, alpha blending, and Retina-aware `glScissor` clipping stacks.
+- **Immediate-Mode UI Toolkit (`UiContext` & `Scene::drawUi`):** Translucent frosted-glass panels (`beginPanel`/`endPanel`), rows, `button`, `toggle`, `slider` (click-drag + scroll wheel), `cycle`, `tabs`, `keyBindButton`, deferred tooltips, keyboard/gamepad focus navigation, and Dear ImGui-style `wantCaptureMouse` click-through prevention.
+- **Built-In Live Settings Overlay (`SettingsMenu` & `SettingsCodec`):** Press **`F1`** or **`Esc`** (or **`Pad Start`**) in any `GameHost` app to tune **Graphics** (render scale, dynamic res, AA, VSync, frame cap, Z-prepass, shadows), **Post** (tone map, exposure, bloom, SSAO, saturation), **Audio** (5 bus volumes/mutes, reverb, test chime), and **Controls** (sensitivity, invert Y, deadzone, live key/mouse/gamepad rebinding) while the 3D scene keeps running live behind the menu (with an optional `"Paused"` toggle and `.cfg` persistence via `GraphicsSettings::settingsPath`).
+- **Expanded Input & Gamepad (`InputMap` & `GameInput`):** Engine-owned `KeyCode`/`MouseButton`/`GamepadButton` actions (`input.actionPressed("Dash")`), Left/Right/Middle mouse edge transitions (`down`/`pressed`/`released`), scroll wheel (`scrollX`/`scrollY`), and cross-platform SFML `sf::Joystick` analog sticks (isotropic scaled radial deadzone) and auto-calibrated triggers.
 
 ### Physics, Performance & Procedural Worlds
 - **Physics & Picking:** Box, Sphere, and Capsule colliders, dynamic rigid bodies, trigger volumes, contact callbacks, `CharacterMotor`, and scale/DPI-invariant `Projection::screenToWorldRay` + `PhysicsEngine::raycast`.
@@ -249,7 +255,7 @@ cam.pitch = std::clamp(cam.pitch - scene().input.lookY * mouseSensitivity, -1.42
 | **Shift** | `input.movement.sprint` |
 | **Space** | `input.jump` |
 | **Mouse + Left-Click** | Capture look in First-Person (`lookX`/`lookY`), or `input.fire` in Third-Person / Top-Down |
-| **Esc** | Release captured mouse cursor |
+| **Esc / F1** | Release captured mouse cursor & toggle built-in Live Settings menu |
 | **E / T / V** | `input.interact` / `input.epoch` / `input.cameraToggle` |
 | **1 – 9** | Switch registered scenes in `SceneManager` |
 | **R** | Reload current scene |
