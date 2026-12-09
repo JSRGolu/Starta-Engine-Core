@@ -84,8 +84,15 @@ void SkyProbe::updateSky(ShaderProgram &skyShader, const GpuMesh &skyTriangle, V
         std::abs(heightFogDensity - lastFogDens) < 1e-4f && nightStars == lastStars)
         return;
     GLint prevDraw = 0;
+    GLint prevViewport[4] = {0, 0, 0, 0};
     glGetIntegerv(DrawFramebufferBinding, &prevDraw);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     skyShader.use();
     skyShader.uniform("aspect", 1.f);
     skyShader.uniform("focal", 1.f); // 90 deg FOV for exact cubemap faces
@@ -110,6 +117,7 @@ void SkyProbe::updateSky(ShaderProgram &skyShader, const GpuMesh &skyTriangle, V
     }
     finishMipmaps();
     gl.BindFramebuffer(DrawFramebuffer, GLuint(prevDraw));
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
     glEnable(GL_DEPTH_TEST);
 
     lastSun = sunDirection;

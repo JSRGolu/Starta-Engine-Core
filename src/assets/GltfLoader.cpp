@@ -1,19 +1,29 @@
+#include "assets/AssetPaths.hpp"
 #include "assets/ModelLoader.hpp"
 #include "assets/TextureLoader.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <variant>
 #include <vector>
 namespace starta {
 namespace {
+
+constexpr std::size_t kMaxGltfFileBytes = 256ull * 1024ull * 1024ull;
+constexpr std::size_t kMaxGltfJsonNodes = 2'000'000;
+constexpr std::size_t kMaxGltfVertices = 16'000'000;
+constexpr std::size_t kMaxGltfAnimKeys = 2'000'000;
+constexpr std::size_t kMaxGltfNodeDepth = 256;
 
 // ---------------------------------------------------------------------------
 // Minimal self-contained JSON parser (RFC 8259)
@@ -31,8 +41,31 @@ struct Json {
     bool isObj() const { return std::holds_alternative<Object>(data); }
 
     bool asBool(bool def = false) const { return isBool() ? std::get<bool>(data) : def; }
-    double asNum(double def = 0.) const { return isNum() ? std::get<double>(data) : def; }
-    int asInt(int def = 0) const { return isNum() ? int(std::get<double>(data)) : def; }
+    double asNum(double def = 0.) const {
+        if (!isNum())
+            return def;
+        double d = std::get<double>(data);
+        return std::isfinite(d) ? d : def;
+    }
+    int asInt(int def = 0) const {
+        if (!isNum())
+            return def;
+        double d = std::get<double>(data);
+        if (!std::isfinite(d) || d < double(INT_MIN) || d > double(INT_MAX))
+            return def;
+        return int(d);
+    }
+    bool asNonNegSize(std::size_t &out) const {
+        if (!isNum())
+            return false;
+        double d = std::get<double>(data);
+        if (!std::isfinite(d) || d < 0. || d != std::trunc(d) || d > 9007199254740991.0)
+            return false;
+        if (d > double(std::numeric_limits<std::size_t>::max()))
+            return false;
+        out = static_cast<std::size_t>(d);
+        return true;
+    }
     const std::string &asStr() const {
         static const std::string empty;
         return isStr() ? std::get<std::string>(data) : empty;
@@ -57,6 +90,7 @@ struct Json {
 struct JsonParser {
     const char *p, *end;
     std::string err;
+    std::size_t nodes = 0;
 
     void skipWs() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
@@ -119,6 +153,8 @@ struct JsonParser {
     bool parseValue(Json &out, int depth = 0) {
         if (depth > 64)
             return err = "JSON nesting too deep", false;
+        if (++nodes > kMaxGltfJsonNodes)
+            return err = "JSON exceeds node budget", false;
         skipWs();
         if (p >= end)
             return err = "unexpected end of JSON", false;
@@ -223,7 +259,11 @@ struct JsonParser {
                 while (p < end && *p >= '0' && *p <= '9') ++p;
             }
             std::string numStr(start, p);
-            out.data = std::strtod(numStr.c_str(), nullptr);
+            char *numEnd = nullptr;
+            double v = std::strtod(numStr.c_str(), &numEnd);
+            if (numEnd != numStr.c_str() + numStr.size() || !std::isfinite(v))
+                return err = "invalid or non-finite JSON number", false;
+            out.data = v;
             return true;
         }
         return err = std::string("unexpected token '") + c + "'", false;
@@ -234,15 +274,23 @@ struct JsonParser {
 // Base64 & Binary helpers
 // ---------------------------------------------------------------------------
 bool readFileBytes(const std::filesystem::path &path, std::vector<std::uint8_t> &out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+        return false;
+    auto fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz > kMaxGltfFileBytes)
+        return false;
+    std::ifstream in(path, std::ios::binary);
     if (!in)
         return false;
-    auto sz = in.tellg();
-    if (sz < 0)
+    try {
+        out.resize(std::size_t(fsz));
+    } catch (const std::bad_alloc &) {
         return false;
-    out.resize(std::size_t(sz));
-    in.seekg(0);
-    return bool(in.read(reinterpret_cast<char *>(out.data()), sz));
+    }
+    if (fsz == 0)
+        return true;
+    return bool(in.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(fsz)));
 }
 
 bool decodeBase64(std::string_view src, std::vector<std::uint8_t> &out) {
@@ -254,20 +302,32 @@ bool decodeBase64(std::string_view src, std::vector<std::uint8_t> &out) {
         if (c == '/') return 63;
         return -1;
     };
+    const std::size_t estSize = (src.size() / 4) * 3 + 3;
+    if (estSize > kMaxGltfFileBytes)
+        return false;
     out.clear();
-    out.reserve((src.size() * 3) / 4);
-    int acc = 0, bits = 0;
+    try {
+        out.reserve(estSize);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    std::uint32_t acc = 0;
+    int bits = 0;
     for (unsigned char c : src) {
         if (c == '=')
             break;
         int v = val(c);
         if (v < 0)
             continue;
-        acc = (acc << 6) | v;
+        acc = (acc << 6) | std::uint32_t(v);
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            out.push_back(std::uint8_t((acc >> bits) & 0xFF));
+            out.push_back(std::uint8_t((acc >> bits) & 0xFFu));
+            if (out.size() > kMaxGltfFileBytes) {
+                out.clear();
+                return false;
+            }
         }
     }
     return true;
@@ -372,8 +432,11 @@ struct GltfDoc {
                 std::memcpy(&v, ptr, 4);
                 return v;
             }
-            default: return std::uint32_t(readFloat(elem, comp));
+            default: return 0u;
             }
+        }
+        bool isUnsignedInt() const {
+            return compType == 5121 || compType == 5123 || compType == 5125;
         }
     };
 
@@ -395,22 +458,34 @@ struct GltfDoc {
         if (bufIdx < 0 || std::size_t(bufIdx) >= buffers.size())
             return v;
         const auto &buf = buffers[bufIdx];
-        std::size_t bvOff = std::size_t(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
-        std::size_t bvLen = std::size_t(bv.get("byteLength") ? bv.get("byteLength")->asInt(0) : 0);
-        std::size_t accOff = std::size_t(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
-        std::size_t count = std::size_t(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+        std::size_t bvOff = 0, bvLen = 0, accOff = 0, count = 0, stride = 0;
+        if (const Json *j = bv.get("byteOffset"); j && !j->asNonNegSize(bvOff))
+            return v;
+        if (const Json *j = bv.get("byteLength"); !j || !j->asNonNegSize(bvLen))
+            return v;
+        if (const Json *j = acc.get("byteOffset"); j && !j->asNonNegSize(accOff))
+            return v;
+        if (const Json *j = acc.get("count"); !j || !j->asNonNegSize(count))
+            return v;
         int compType = acc.get("componentType") ? acc.get("componentType")->asInt(0) : 0;
         int compCount = acc.get("type") ? numComponents(acc.get("type")->asStr()) : 0;
         int cBytes = componentBytes(compType);
         if (count == 0 || compCount == 0 || cBytes == 0)
             return v;
         std::size_t elemSize = std::size_t(compCount) * std::size_t(cBytes);
-        std::size_t stride = std::size_t(bv.get("byteStride") ? bv.get("byteStride")->asInt(0) : 0);
+        if (const Json *j = bv.get("byteStride")) {
+            if (!j->asNonNegSize(stride))
+                return v;
+            if (stride != 0 && stride < elemSize)
+                return v;
+        }
         if (stride == 0)
             stride = elemSize;
-        if (bvOff + bvLen > buf.size())
+        if (bvOff > buf.size() || bvLen > buf.size() - bvOff)
             return v;
-        if (accOff + (count - 1) * stride + elemSize > bvLen)
+        if (accOff > bvLen || elemSize > bvLen - accOff)
+            return v;
+        if (count - 1 > (bvLen - accOff - elemSize) / stride)
             return v;
         v.base = buf.data() + bvOff + accOff;
         v.count = count;
@@ -444,10 +519,11 @@ struct GltfDoc {
             if (bvs && bvIdx >= 0 && std::size_t(bvIdx) < bvs->asArr().size()) {
                 const Json &bv = bvs->asArr()[bvIdx];
                 int bufIdx = bv.get("buffer") ? bv.get("buffer")->asInt(-1) : -1;
-                std::size_t off = std::size_t(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
-                std::size_t len = std::size_t(bv.get("byteLength") ? bv.get("byteLength")->asInt(0) : 0);
-                if (bufIdx >= 0 && std::size_t(bufIdx) < buffers.size() &&
-                    off + len <= buffers[bufIdx].size()) {
+                std::size_t off = 0, len = 0;
+                bool okOff = !bv.get("byteOffset") || bv.get("byteOffset")->asNonNegSize(off);
+                bool okLen = bv.get("byteLength") && bv.get("byteLength")->asNonNegSize(len);
+                if (okOff && okLen && bufIdx >= 0 && std::size_t(bufIdx) < buffers.size() &&
+                    off <= buffers[bufIdx].size() && len <= buffers[bufIdx].size() - off) {
                     std::span<const std::uint8_t> slice(buffers[bufIdx].data() + off, len);
                     auto r = srgb ? TextureLoader::loadAlbedoMemory(slice, true)
                                   : TextureLoader::loadLinearMemory(slice, true);
@@ -466,13 +542,12 @@ struct GltfDoc {
                         result = r.value;
                 }
             } else if (!uri.empty()) {
-                std::filesystem::path p = std::filesystem::path(uri);
-                if (p.is_relative() && !baseDir.empty())
-                    p = baseDir / p;
-                auto r = srgb ? TextureLoader::loadAlbedo(p, true)
-                              : TextureLoader::loadLinear(p, true);
-                if (r)
-                    result = r.value;
+                if (auto safePath = AssetPaths::resolveWithin(baseDir, uri, true)) {
+                    auto r = srgb ? TextureLoader::loadAlbedo(*safePath, true)
+                                  : TextureLoader::loadLinear(*safePath, true);
+                    if (r)
+                        result = r.value;
+                }
             }
         }
         if (result)
@@ -496,6 +571,8 @@ void decomposeMatrix(const std::array<double, 16> &m, Vec3 &pos, Quat &rot, Vec3
 }
 
 LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
+    std::size_t totalExpandedVerts = 0;
+    std::size_t totalAnimKeys = 0;
     // 1. Parse materials
     std::vector<MaterialPtr> materials;
     if (const Json *matsJ = doc.root.get("materials")) {
@@ -626,18 +703,25 @@ LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
                 std::vector<std::uint32_t> indices;
                 if (const Json *idxJ = pj.get("indices")) {
                     auto idxV = doc.accessor(idxJ->asInt(-1));
-                    if (!idxV.valid())
+                    if (!idxV.valid() || !idxV.isUnsignedInt())
                         continue;
+                    if (idxV.count > kMaxGltfVertices || totalExpandedVerts + idxV.count > kMaxGltfVertices)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: model exceeds vertex budget");
                     indices.resize(idxV.count);
                     for (std::size_t k = 0; k < idxV.count; ++k)
                         indices[k] = idxV.readUint(k);
                 } else {
+                    if (posV.count > kMaxGltfVertices || totalExpandedVerts + posV.count > kMaxGltfVertices)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: model exceeds vertex budget");
                     indices.resize(posV.count);
                     for (std::size_t k = 0; k < posV.count; ++k)
                         indices[k] = std::uint32_t(k);
                 }
                 if (indices.size() < 3)
                     continue;
+                totalExpandedVerts += indices.size();
 
                 auto mesh = std::make_shared<Mesh>();
                 mesh->reserve(indices.size());
@@ -647,7 +731,8 @@ LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
                     uvs->reserve(indices.size() * 2);
                 }
                 std::shared_ptr<SkinData> skin;
-                if (jntV.valid() && wgtV.valid() && jntV.compCount == 4 && wgtV.compCount == 4) {
+                if (jntV.valid() && jntV.isUnsignedInt() && wgtV.valid() && jntV.compCount == 4 &&
+                    wgtV.compCount == 4) {
                     skin = std::make_shared<SkinData>();
                     skin->joints.reserve(indices.size() * 4);
                     skin->weights.reserve(indices.size() * 4);
@@ -797,14 +882,50 @@ LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
                 }
             }
         }
-        // Wire parent indices from children lists
+        // Wire parent indices from children lists (reject self-parenting, duplicate parents, cycles)
         for (std::size_t ni = 0; ni < arr.size(); ++ni) {
             if (const Json *chJ = arr[ni].get("children")) {
                 for (const Json &c : chJ->asArr()) {
                     int ci = c.asInt(-1);
-                    if (ci >= 0 && std::size_t(ci) < model->nodes.size())
-                        model->nodes[ci].parentIndex = int(ni);
+                    if (ci < 0 || std::size_t(ci) >= model->nodes.size())
+                        continue;
+                    if (std::size_t(ci) == ni)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: node cannot parent itself");
+                    if (model->nodes[ci].parentIndex >= 0)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: node has multiple parents");
+                    model->nodes[ci].parentIndex = int(ni);
                 }
+            }
+        }
+        // Validate DAG (no cycles and bounded hierarchy depth)
+        {
+            std::vector<std::uint8_t> color(model->nodes.size(), 0); // 0=unvisited,1=visiting,2=done
+            std::vector<std::size_t> chain;
+            for (std::size_t start = 0; start < model->nodes.size(); ++start) {
+                if (color[start] == 2)
+                    continue;
+                chain.clear();
+                std::size_t cur = start;
+                while (true) {
+                    if (color[cur] == 2)
+                        break;
+                    if (color[cur] == 1)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: cyclic node hierarchy");
+                    color[cur] = 1;
+                    chain.push_back(cur);
+                    if (chain.size() > kMaxGltfNodeDepth)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: node hierarchy exceeds max depth");
+                    int p = model->nodes[cur].parentIndex;
+                    if (p < 0 || std::size_t(p) >= model->nodes.size())
+                        break;
+                    cur = std::size_t(p);
+                }
+                for (std::size_t idx : chain)
+                    color[idx] = 2;
             }
         }
         // Populate bone names from their target nodes
@@ -872,41 +993,57 @@ LoadResult<ModelAssetPtr> parseGltfDocument(GltfDoc &doc) {
                 InterpMode mode = (interpStr == "STEP") ? InterpMode::Step : InterpMode::Linear;
                 std::size_t nKeys = cubic ? std::min(inV.count, outV.count / 3)
                                           : std::min(inV.count, outV.count);
+                if (nKeys > kMaxGltfAnimKeys || totalAnimKeys + nKeys > kMaxGltfAnimKeys)
+                    return LoadResult<ModelAssetPtr>::failure(
+                        "GltfLoader: animation exceeds keyframe budget");
+                totalAnimKeys += nKeys;
                 const std::string &path = target->get("path")->asStr();
                 NodeChannel &nc = getChannel(nodeIdx);
 
                 auto outIndex = [&](std::size_t k) { return cubic ? (k * 3 + 1) : k; };
                 if (path == "translation" && outV.compCount == 3) {
                     nc.posInterp = mode;
-                    nc.positions.reserve(nKeys);
+                    nc.positions.reserve(nc.positions.size() + nKeys);
                     for (std::size_t k = 0; k < nKeys; ++k) {
                         double t = inV.readFloat(k, 0);
+                        if (!std::isfinite(t))
+                            continue;
                         std::size_t oi = outIndex(k);
                         nc.positions.push_back(
                             {t, {outV.readFloat(oi, 0), outV.readFloat(oi, 1), outV.readFloat(oi, 2)}});
                         clip.duration = std::max(clip.duration, t);
                     }
+                    std::stable_sort(nc.positions.begin(), nc.positions.end(),
+                                     [](const auto &a, const auto &b) { return a.time < b.time; });
                 } else if (path == "rotation" && outV.compCount == 4) {
                     nc.rotInterp = mode;
-                    nc.rotations.reserve(nKeys);
+                    nc.rotations.reserve(nc.rotations.size() + nKeys);
                     for (std::size_t k = 0; k < nKeys; ++k) {
                         double t = inV.readFloat(k, 0);
+                        if (!std::isfinite(t))
+                            continue;
                         std::size_t oi = outIndex(k);
                         nc.rotations.push_back(
                             {t, Quat::normalize({outV.readFloat(oi, 0), outV.readFloat(oi, 1),
                                                  outV.readFloat(oi, 2), outV.readFloat(oi, 3)})});
                         clip.duration = std::max(clip.duration, t);
                     }
+                    std::stable_sort(nc.rotations.begin(), nc.rotations.end(),
+                                     [](const auto &a, const auto &b) { return a.time < b.time; });
                 } else if (path == "scale" && outV.compCount == 3) {
                     nc.scaleInterp = mode;
-                    nc.scales.reserve(nKeys);
+                    nc.scales.reserve(nc.scales.size() + nKeys);
                     for (std::size_t k = 0; k < nKeys; ++k) {
                         double t = inV.readFloat(k, 0);
+                        if (!std::isfinite(t))
+                            continue;
                         std::size_t oi = outIndex(k);
                         nc.scales.push_back(
                             {t, {outV.readFloat(oi, 0), outV.readFloat(oi, 1), outV.readFloat(oi, 2)}});
                         clip.duration = std::max(clip.duration, t);
                     }
+                    std::stable_sort(nc.scales.begin(), nc.scales.end(),
+                                     [](const auto &a, const auto &b) { return a.time < b.time; });
                 }
             }
             if (!clip.channels.empty())
@@ -930,14 +1067,18 @@ LoadResult<ModelAssetPtr> loadBuffersAndParse(GltfDoc &doc,
             if (const Json *uriJ = bj.get("uri")) {
                 const std::string &uri = uriJ->asStr();
                 if (uri.rfind("data:", 0) == 0) {
-                    decodeDataUri(uri, doc.buffers[i]);
+                    if (!decodeDataUri(uri, doc.buffers[i]))
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: invalid embedded data URI buffer");
                 } else if (!uri.empty()) {
-                    std::filesystem::path p = std::filesystem::path(uri);
-                    if (p.is_relative() && !doc.baseDir.empty())
-                        p = doc.baseDir / p;
-                    if (!readFileBytes(p, doc.buffers[i]))
-                        return LoadResult<ModelAssetPtr>::failure("GltfLoader: missing external buffer '" +
-                                                                  p.string() + "'");
+                    auto safePath = AssetPaths::resolveWithin(doc.baseDir, uri, true);
+                    if (!safePath)
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: rejected unsafe external buffer URI '" + uri + "'");
+                    if (!readFileBytes(*safePath, doc.buffers[i]))
+                        return LoadResult<ModelAssetPtr>::failure(
+                            "GltfLoader: missing external buffer '" +
+                            AssetPaths::pathToUtf8(*safePath) + "'");
                 }
             } else if (i == 0 && !embeddedBin.empty()) {
                 doc.buffers[i] = std::move(embeddedBin);
@@ -951,59 +1092,76 @@ LoadResult<ModelAssetPtr> loadBuffersAndParse(GltfDoc &doc,
 
 LoadResult<ModelAssetPtr> ModelLoader::loadGlbMemory(std::span<const std::uint8_t> bytes,
                                                      const std::filesystem::path &baseDir) {
-    if (bytes.size() < 20)
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: GLB buffer too small");
-    if (readU32Le(bytes.data()) != 0x46546C67u) // "glTF"
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: invalid GLB magic header");
-    std::uint32_t version = readU32Le(bytes.data() + 4);
-    if (version != 2)
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: unsupported glTF version " +
-                                                  std::to_string(version));
-    std::uint32_t totalLen = readU32Le(bytes.data() + 8);
-    if (totalLen > bytes.size())
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: truncated GLB payload");
+    try {
+        if (bytes.size() < 20)
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: GLB buffer too small");
+        if (bytes.size() > kMaxGltfFileBytes)
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: GLB buffer exceeds size limit");
+        if (readU32Le(bytes.data()) != 0x46546C67u) // "glTF"
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: invalid GLB magic header");
+        std::uint32_t version = readU32Le(bytes.data() + 4);
+        if (version != 2)
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: unsupported glTF version " +
+                                                      std::to_string(version));
+        std::uint32_t totalLen = readU32Le(bytes.data() + 8);
+        if (totalLen < 12 || std::size_t(totalLen) > bytes.size())
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: truncated GLB payload");
 
-    std::string_view jsonChunk;
-    std::vector<std::uint8_t> binChunk;
-    std::size_t off = 12;
-    while (off + 8 <= totalLen) {
-        std::uint32_t chunkLen = readU32Le(bytes.data() + off);
-        std::uint32_t chunkType = readU32Le(bytes.data() + off + 4);
-        off += 8;
-        if (off + chunkLen > totalLen)
-            return LoadResult<ModelAssetPtr>::failure("GltfLoader: GLB chunk exceeds file length");
-        if (chunkType == 0x4E4F534Au && jsonChunk.empty()) { // "JSON"
-            jsonChunk = std::string_view(reinterpret_cast<const char *>(bytes.data() + off), chunkLen);
-        } else if (chunkType == 0x004E4942u && binChunk.empty()) { // "BIN\0"
-            binChunk.assign(bytes.data() + off, bytes.data() + off + chunkLen);
+        std::string_view jsonChunk;
+        std::vector<std::uint8_t> binChunk;
+        std::size_t off = 12;
+        while (std::size_t(totalLen) - off >= 8) {
+            std::uint32_t chunkLen = readU32Le(bytes.data() + off);
+            std::uint32_t chunkType = readU32Le(bytes.data() + off + 4);
+            off += 8;
+            if (std::size_t(chunkLen) > std::size_t(totalLen) - off)
+                return LoadResult<ModelAssetPtr>::failure(
+                    "GltfLoader: GLB chunk exceeds file length");
+            if (chunkType == 0x4E4F534Au && jsonChunk.empty()) { // "JSON"
+                jsonChunk =
+                    std::string_view(reinterpret_cast<const char *>(bytes.data() + off), chunkLen);
+            } else if (chunkType == 0x004E4942u && binChunk.empty()) { // "BIN\0"
+                binChunk.assign(bytes.data() + off, bytes.data() + off + chunkLen);
+            }
+            off += chunkLen;
         }
-        off += chunkLen;
-    }
-    if (jsonChunk.empty())
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: GLB missing JSON chunk");
+        if (jsonChunk.empty())
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: GLB missing JSON chunk");
 
-    GltfDoc doc;
-    doc.baseDir = baseDir;
-    JsonParser parser{jsonChunk.data(), jsonChunk.data() + jsonChunk.size(), {}};
-    if (!parser.parseValue(doc.root))
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: JSON parse error: " + parser.err);
-    return loadBuffersAndParse(doc, std::move(binChunk));
+        GltfDoc doc;
+        doc.baseDir = baseDir;
+        JsonParser parser{jsonChunk.data(), jsonChunk.data() + jsonChunk.size(), {}, 0};
+        if (!parser.parseValue(doc.root))
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: JSON parse error: " +
+                                                      parser.err);
+        return loadBuffersAndParse(doc, std::move(binChunk));
+    } catch (const std::bad_alloc &) {
+        return LoadResult<ModelAssetPtr>::failure("GltfLoader: out of memory");
+    }
 }
 
 LoadResult<ModelAssetPtr> ModelLoader::loadGltf(const std::filesystem::path &path) {
-    std::vector<std::uint8_t> bytes;
-    if (!readFileBytes(path, bytes))
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: cannot open '" + path.string() + "'");
-    if (bytes.size() >= 4 && readU32Le(bytes.data()) == 0x46546C67u)
-        return loadGlbMemory(bytes, path.parent_path());
+    try {
+        std::vector<std::uint8_t> bytes;
+        if (!readFileBytes(path, bytes))
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: cannot open '" +
+                                                      AssetPaths::pathToUtf8(path) + "'");
+        if (bytes.size() >= 4 && readU32Le(bytes.data()) == 0x46546C67u)
+            return loadGlbMemory(bytes, path.parent_path());
 
-    GltfDoc doc;
-    doc.baseDir = path.parent_path();
-    JsonParser parser{reinterpret_cast<const char *>(bytes.data()),
-                      reinterpret_cast<const char *>(bytes.data() + bytes.size()),
-                      {}};
-    if (!parser.parseValue(doc.root))
-        return LoadResult<ModelAssetPtr>::failure("GltfLoader: JSON parse error: " + parser.err);
-    return loadBuffersAndParse(doc, {});
+        std::string_view jsonText(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        if (jsonText.size() >= 3 && std::uint8_t(jsonText[0]) == 0xEF &&
+            std::uint8_t(jsonText[1]) == 0xBB && std::uint8_t(jsonText[2]) == 0xBF)
+            jsonText.remove_prefix(3);
+        GltfDoc doc;
+        doc.baseDir = path.parent_path();
+        JsonParser parser{jsonText.data(), jsonText.data() + jsonText.size(), {}, 0};
+        if (!parser.parseValue(doc.root))
+            return LoadResult<ModelAssetPtr>::failure("GltfLoader: JSON parse error: " +
+                                                      parser.err);
+        return loadBuffersAndParse(doc, {});
+    } catch (const std::bad_alloc &) {
+        return LoadResult<ModelAssetPtr>::failure("GltfLoader: out of memory");
+    }
 }
 } // namespace starta

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -384,6 +385,85 @@ void testSceneAudioLifecycle() {
     check(mixer.telemetry().activeVoices == 0,
           "Destroying entity automatically fades out and stops its AudioSourceComponent");
 }
+
+void testPhase1AudioHardening() {
+    // 1. SpscQueue::push(T&&) must NOT move/destroy caller object when queue is full
+    {
+        SpscQueue<std::shared_ptr<int>, 4> q; // capacity 3 usable slots
+        for (int i = 0; i < 3; ++i)
+            check(q.push(std::make_shared<int>(i)), "SpscQueue pushes up to Capacity - 1");
+        auto extra = std::make_shared<int>(99);
+        check(!q.push(std::move(extra)), "SpscQueue rejects push when full");
+        check(extra != nullptr && *extra == 99,
+              "SpscQueue::push(T&&) preserves caller ownership on full queue (zero RT free)");
+    }
+
+    // 2. WAV loader handles chunkSize == 0xFFFFFFFF without infinite loop and sanitizes float NaN
+    {
+        std::vector<std::uint8_t> loopWav(52, 0);
+        std::memcpy(loopWav.data(), "RIFF", 4);
+        std::memcpy(loopWav.data() + 8, "WAVE", 4);
+        std::memcpy(loopWav.data() + 12, "JUNK", 4);
+        std::uint32_t huge = 0xFFFFFFFFu;
+        std::memcpy(loopWav.data() + 16, &huge, 4);
+        auto res = AudioLoader::loadWavMemory(loopWav);
+        check(!res.ok(), "AudioLoader rejects 0xFFFFFFFF chunkSize without hanging or OOB");
+
+        // 32-bit float WAV containing NaN & +Inf must decode to finite 0.f samples
+        std::vector<float> badFloats{std::numeric_limits<float>::quiet_NaN(),
+                                     std::numeric_limits<float>::infinity(), 0.5f, -0.5f};
+        std::vector<std::uint8_t> floatWav(44 + badFloats.size() * 4, 0);
+        auto writeU16 = [&](std::size_t o, std::uint16_t v) { std::memcpy(floatWav.data() + o, &v, 2); };
+        auto writeU32 = [&](std::size_t o, std::uint32_t v) { std::memcpy(floatWav.data() + o, &v, 4); };
+        std::memcpy(floatWav.data(), "RIFF", 4);
+        writeU32(4, std::uint32_t(floatWav.size() - 8));
+        std::memcpy(floatWav.data() + 8, "WAVE", 4);
+        std::memcpy(floatWav.data() + 12, "fmt ", 4);
+        writeU32(16, 16);
+        writeU16(20, 3); // IEEE float
+        writeU16(22, 1); // mono
+        writeU32(24, 48000);
+        writeU32(28, 48000 * 4);
+        writeU16(32, 4);
+        writeU16(34, 32);
+        std::memcpy(floatWav.data() + 36, "data", 4);
+        writeU32(40, std::uint32_t(badFloats.size() * 4));
+        std::memcpy(floatWav.data() + 44, badFloats.data(), badFloats.size() * 4);
+        auto dec = AudioLoader::loadWavMemory(floatWav);
+        check(dec.ok() && dec.value && dec.value->samples.size() == 4,
+              "AudioLoader decodes float32 WAV with NaN/Inf safely");
+        for (float s : dec.value->samples)
+            check(std::isfinite(s), "AudioLoader sanitizes NaN/Inf float WAV samples to finite");
+    }
+
+    // 3. AudioMixer + StereoReverb at 96 kHz survives NaN VoiceParams without muting future audio
+    {
+        AudioMixer mixer(96000);
+        mixer.setReverb(ReverbPreset::Hall);
+        auto tone = SoundSynth::tone(440.f, 0.25f, WaveShape::Sine, {0.002f, 0.f, 1.f, 0.002f}, 0.5f);
+        VoiceParams bad;
+        bad.volume = std::numeric_limits<float>::quiet_NaN();
+        bad.pitch = std::numeric_limits<float>::quiet_NaN();
+        bad.spatial = true;
+        bad.position = {std::numeric_limits<double>::quiet_NaN(), 0, 0};
+        bad.reverbSend = 1.f;
+        mixer.play(tone, bad);
+
+        std::vector<float> buf(2048 * 2, 0.f);
+        mixer.renderFrames(buf.data(), 2048);
+        for (float s : buf)
+            check(std::isfinite(s), "AudioMixer + 96kHz StereoReverb emits strictly finite samples on NaN params");
+
+        // Follow up with a clean voice — reverb must NOT be NaN-latched / muted
+        VoiceParams good;
+        good.volume = 0.7f;
+        good.reverbSend = 0.5f;
+        mixer.play(tone, good);
+        mixer.renderFrames(buf.data(), 2048);
+        check(channelRms(buf, 0, 256) > 0.05f,
+              "96kHz AudioMixer continues producing audio cleanly after NaN params");
+    }
+}
 } // namespace
 
 int main() {
@@ -393,10 +473,11 @@ int main() {
         testSpatialPanningAttenuationAndAir();
         testReverbBiquadBusesAndLimiter();
         testSceneAudioLifecycle();
-        std::cout << "PASS v0.3 Milestone 2B audio suite: WAV 8/16/24/32f, SoundSynth, "
-                     "Hermite resampling, 3D panning/attenuation/air-absorption, Doppler, "
-                     "Cave reverb, Biquad, Bus isolation, 64-voice stealing, SoftLimiter, "
-                     "and SceneAudio entity lifecycle\n";
+        testPhase1AudioHardening();
+        std::cout << "PASS v0.3 Milestone 2B audio suite + Phase 1 hardening checks: WAV 8/16/24/32f, "
+                     "SoundSynth, Hermite resampling, 3D panning/attenuation/air-absorption, Doppler, "
+                     "Cave/96kHz reverb, Biquad, Bus isolation, 64-voice stealing, SoftLimiter, "
+                     "SceneAudio lifecycle, SPSC RT-safety, and NaN immunity\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';

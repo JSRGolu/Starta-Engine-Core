@@ -4,14 +4,21 @@
 namespace starta {
 Scene::~Scene() {
     objects.clear();
+    deferredRelease.clear();
     idIndex.clear();
 }
 void Scene::clear() {
+    ++sceneGeneration;
+    if (dispatchDepth > 0) {
+        for (auto &obj : objects)
+            deferredRelease.push_back(std::move(obj));
+    }
     objects.clear();
     idIndex.clear();
     previous.clear();
     next = 1;
     cameraTarget = 0;
+    clock.reset();
 }
 Entity &Scene::spawn(std::string name, Vec3 position) {
     auto id = next++;
@@ -29,6 +36,8 @@ Entity *Scene::find(std::uint64_t id) const {
     return e->active() ? e : nullptr;
 }
 void Scene::reparent(Entity &child, std::uint64_t newParentId) {
+    if (!child.alive)
+        return;
     if (child.parentEntity == newParentId)
         return;
     if (newParentId == child.id)
@@ -153,40 +162,55 @@ void Scene::enableWorld(Seeds seeds, int radius, int budget) {
     procedural = std::make_unique<ProceduralWorld>(terrain, seeds, radius, budget);
 }
 void Scene::startScripts() {
+    DispatchScope scope(*this);
+    const std::uint64_t gen = sceneGeneration;
     auto count = objects.size();
     for (size_t i = 0; i < count; ++i) {
+        if (sceneGeneration != gen || i >= objects.size())
+            return;
         auto &e = *objects[i];
         if (!e.active())
             continue;
         auto sc = e.scripts.size();
         for (size_t k = 0; k < sc; ++k) {
-            if (!e.active())
+            if (sceneGeneration != gen || !e.active())
                 break;
             auto &s = *e.scripts[k];
             if (!s.started) {
                 s.started = true;
                 s.onStart();
+                if (sceneGeneration != gen)
+                    return;
             }
         }
     }
 }
 void Scene::fixed(double dt) {
+    DispatchScope scope(*this);
+    const std::uint64_t gen = sceneGeneration;
     startScripts();
+    if (sceneGeneration != gen)
+        return;
     for (auto &e : objects)
         if (e->active() && e->body)
             e->transform.snapshot();
     auto count = objects.size();
     for (size_t i = 0; i < count; ++i) {
+        if (sceneGeneration != gen || i >= objects.size())
+            return;
         auto &e = *objects[i];
         if (!e.active())
             continue;
         auto sc = e.scripts.size();
         for (size_t k = 0; k < sc; ++k) {
-            if (!e.active())
+            if (sceneGeneration != gen || !e.active())
                 break;
             auto &s = *e.scripts[k];
-            if (s.started)
+            if (s.started) {
                 s.onFixedUpdate(dt);
+                if (sceneGeneration != gen)
+                    return;
+            }
         }
     }
     simulate(dt);
@@ -196,40 +220,58 @@ void Scene::tick(double dt, const GameInput &frame) {
         throw std::invalid_argument("Invalid frame delta");
     dt = std::min(dt, .2);
     input = frame;
-    startScripts();
-    if (procedural)
-        procedural->update(rig.camera.position, dt);
-    onUpdate(dt);
-    auto count = objects.size();
-    for (size_t i = 0; i < count; ++i) {
-        auto &e = *objects[i];
-        if (!e.active())
-            continue;
-        auto sc = e.scripts.size();
-        for (size_t k = 0; k < sc; ++k) {
+    {
+        DispatchScope scope(*this);
+        const std::uint64_t gen = sceneGeneration;
+        startScripts();
+        if (sceneGeneration != gen)
+            return;
+        if (procedural)
+            procedural->update(rig.camera.position, dt);
+        onUpdate(dt);
+        if (sceneGeneration != gen)
+            return;
+        auto count = objects.size();
+        for (size_t i = 0; i < count; ++i) {
+            if (sceneGeneration != gen || i >= objects.size())
+                return;
+            auto &e = *objects[i];
             if (!e.active())
-                break;
-            auto &s = *e.scripts[k];
-            if (s.started)
-                s.onUpdate(dt);
+                continue;
+            auto sc = e.scripts.size();
+            for (size_t k = 0; k < sc; ++k) {
+                if (sceneGeneration != gen || !e.active())
+                    break;
+                auto &s = *e.scripts[k];
+                if (s.started) {
+                    s.onUpdate(dt);
+                    if (sceneGeneration != gen)
+                        return;
+                }
+            }
         }
-    }
-    clock.advance(dt, [&](double step) { fixed(step); });
-    // Advance deterministic particle emitters and 3D ribbon trails at latest world poses.
-    for (auto &e : objects) {
-        if (!e->active())
-            continue;
-        if (e->particles || e->trail) {
-            WorldTransform wt = worldTransform(*e, interpolateTransforms);
-            if (e->particles)
-                e->particles->step(dt, wt.position, unit(wt.col1, {0, 1, 0}));
-            if (e->trail)
-                e->trail->step(dt, wt.position);
+        clock.advance(dt, [&](double step) {
+            if (sceneGeneration == gen)
+                fixed(step);
+        });
+        if (sceneGeneration != gen)
+            return;
+        // Advance deterministic particle emitters and 3D ribbon trails at latest world poses.
+        for (auto &e : objects) {
+            if (!e->active())
+                continue;
+            if (e->particles || e->trail) {
+                WorldTransform wt = worldTransform(*e, interpolateTransforms);
+                if (e->particles)
+                    e->particles->step(dt, wt.position, unit(wt.col1, {0, 1, 0}));
+                if (e->trail)
+                    e->trail->step(dt, wt.position);
+            }
         }
-    }
-    if (auto target = find(cameraTarget)) {
-        auto pos = worldTransform(*target, interpolateTransforms).position;
-        rig.follow(pos, dt, this, target);
+        if (auto target = find(cameraTarget)) {
+            auto pos = worldTransform(*target, interpolateTransforms).position;
+            rig.follow(pos, dt, this, target);
+        }
     }
     compactDead();
 }

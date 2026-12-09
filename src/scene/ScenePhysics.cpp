@@ -74,17 +74,24 @@ void Scene::simulate(double dt) {
         }
     }
 
+    DispatchScope scope(*this);
+    const std::uint64_t gen = sceneGeneration;
+
     enum class ContactPhase { Enter, Stay, Exit };
     auto dispatch = [&](std::uint64_t x, std::uint64_t y, bool trigger, ContactPhase phase) {
-        Entity *a = x ? find(x) : nullptr;
-        Entity *b = y ? find(y) : nullptr;
-        auto notify = [&](Entity *e, Entity *other) {
+        if (sceneGeneration != gen)
+            return;
+        auto notify = [&](std::uint64_t selfId, std::uint64_t otherId) {
+            if (sceneGeneration != gen || selfId == 0)
+                return;
+            Entity *e = find(selfId);
             if (!e || !e->active())
                 return;
             auto sc = e->scripts.size();
             for (size_t k = 0; k < sc; ++k) {
-                if (!e->active())
+                if (sceneGeneration != gen || !e->active())
                     break;
+                Entity *other = otherId ? find(otherId) : nullptr;
                 auto &s = *e->scripts[k];
                 if (!s.started)
                     continue;
@@ -100,25 +107,35 @@ void Scene::simulate(double dt) {
                 }
             }
         };
-        if (phase != ContactPhase::Exit && (!b || (x && !a)))
+        if (phase != ContactPhase::Exit && (!find(y) || (x && !find(x))))
             return;
-        notify(a, b);
-        notify(b, a);
+        notify(x, y);
+        notify(y, x);
     };
+
+    // Snapshot previous contacts into a local map so Scene::clear() during callbacks never
+    // invalidates iterators or leaves stale pre-clear contacts in `previous`.
+    Contacts prevContacts = std::move(previous);
+    previous.clear();
 
     // Enter & Stay callbacks for active contacts
     for (const auto &[pair, trigger] : current) {
-        bool existed = previous.find(pair) != previous.end();
+        if (sceneGeneration != gen)
+            return;
+        bool existed = prevContacts.find(pair) != prevContacts.end();
         dispatch(pair.first, pair.second, trigger,
                  existed ? ContactPhase::Stay : ContactPhase::Enter);
     }
 
     // Exit callbacks for contacts that separated or had an entity destroyed
-    for (const auto &[pair, wasTrigger] : previous) {
+    for (const auto &[pair, wasTrigger] : prevContacts) {
+        if (sceneGeneration != gen)
+            return;
         if (current.find(pair) == current.end())
             dispatch(pair.first, pair.second, wasTrigger, ContactPhase::Exit);
     }
 
-    previous.swap(current);
+    if (sceneGeneration == gen)
+        previous.swap(current);
 }
 } // namespace starta

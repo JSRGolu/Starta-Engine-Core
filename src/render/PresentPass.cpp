@@ -39,7 +39,8 @@ vec3 acesToneMap(vec3 x) {
 }
 vec3 toDisplay(vec3 c) {
     c = clamp(c, vec3(0.), vec3(1.));
-    return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-7)), vec3(1. / 2.4)) - .055,
+               step(vec3(.0031308), c));
 }
 void main() {
     vec3 linear = max(texture(sceneColor, uv).rgb, vec3(0.));
@@ -138,13 +139,15 @@ vec3 viewPos(vec2 tc) {
 void main() {
     float z = texture(depthTex, uv).r;
     if (z >= 0.99995) {
-        pixel = vec4(1.);
+        pixel = vec4(1., 1e4, 0., 1.);
         return;
     }
     vec3 p = viewPos(uv);
-    vec3 px = viewPos(uv + vec2(invSize.x, 0.));
-    vec3 py = viewPos(uv + vec2(0., invSize.y));
-    vec3 n = normalize(cross(px - p, py - p));
+    vec3 px = viewPos(min(uv + vec2(invSize.x, 0.), vec2(1. - invSize.x * 0.5)));
+    vec3 py = viewPos(min(uv + vec2(0., invSize.y), vec2(1. - invSize.y * 0.5)));
+    vec3 cr = cross(px - p, py - p);
+    float crLen2 = dot(cr, cr);
+    vec3 n = crLen2 > 1e-12 ? cr * inversesqrt(crLen2) : vec3(0., 0., -1.);
     if (n.z > 0.) n = -n;
     // Deterministic screen-space rotation from integer pixel coordinates.
     float angle = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
@@ -166,7 +169,7 @@ void main() {
         }
     }
     float ao = clamp(1. - (occ / float(taps)) * aoIntensity * 2.2, 0.2, 1.);
-    pixel = vec4(ao, z, 0., 1.);
+    pixel = vec4(ao, p.z, 0., 1.);
 })";
 
 constexpr auto aoBlurFS = R"(#version 330 core
@@ -177,12 +180,13 @@ uniform vec2 invSize;
 void main() {
     vec2 center = texture(aoTex, uv).rg;
     float sum = center.r, weight = 1.;
+    float depthThresh = max(0.05, 0.04 * abs(center.g));
     for (int x = -2; x <= 2; ++x) {
         for (int y = -2; y <= 2; ++y) {
             if (x == 0 && y == 0) continue;
             vec2 s = texture(aoTex, uv + vec2(float(x), float(y)) * invSize).rg;
             float dz = abs(s.g - center.g);
-            float w = exp(-float(x * x + y * y) * 0.25) * step(dz, 0.003);
+            float w = exp(-float(x * x + y * y) * 0.25) * step(dz, depthThresh);
             sum += s.r * w;
             weight += w;
         }
@@ -219,7 +223,7 @@ void PresentPass::ensureSurface(Surface &s, PixelSize size, bool hdr) {
     releaseSurface(s);
     if (size.empty())
         return;
-    GLint draw, read, bound;
+    GLint draw = 0, read = 0, bound = 0;
     glGetIntegerv(DrawFramebufferBinding, &draw);
     glGetIntegerv(ReadFramebufferBinding, &read);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
@@ -252,14 +256,21 @@ void PresentPass::run(const RenderTarget &source, GLuint destination, const Fram
                       const Projection &projection, const PostSettings &post, bool fxaa) {
     if (!source.colorTexture() || frame.drawable.empty())
         return;
+    // Defensively reset fullscreen pipeline state so leaked cull/scissor/blend state from
+    // previous passes can never back-face cull post-processing to black.
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     PixelSize half{std::max(1u, source.size().x / 2), std::max(1u, source.size().y / 2)};
 
-    // 1. Optional half-resolution SSAO.
+    // 1. Optional half-resolution SSAO (16-bit float target preserves linear depth for bilateral blur).
     bool useAo = post.ambientOcclusion && post.aoIntensity > 0.001f && source.depthTexture() != 0;
     if (useAo) {
-        ensureSurface(aoA, half, false);
-        ensureSurface(aoB, half, false);
+        ensureSurface(aoA, half, true);
+        ensureSurface(aoB, half, true);
         gl.BindFramebuffer(DrawFramebuffer, aoA.fbo);
         glViewport(0, 0, GLsizei(half.x), GLsizei(half.y));
         aoProg.use();

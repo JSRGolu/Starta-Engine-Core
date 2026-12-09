@@ -19,7 +19,8 @@ struct TextureImage {
     bool srgb = true;
     std::vector<std::uint8_t> pixels; // width * height * 4 bytes, row-major RGBA8
     bool valid() const {
-        return width > 0 && height > 0 && pixels.size() == std::size_t(width) * height * 4;
+        return width > 0 && height > 0 && width <= 65536u && height <= 65536u &&
+               pixels.size() == std::size_t(width) * std::size_t(height) * 4;
     }
 };
 using TextureImagePtr = std::shared_ptr<const TextureImage>;

@@ -230,8 +230,10 @@ void Renderer::observe(WorldState &world) {
             retirements.post([retired] {});
         }
     }));
-    connections.push_back(world.regenerated.observe(
-        [this](const OnSeedsRegenerated &e) { terrainSeed = e.seeds.world; }));
+    connections.push_back(world.regenerated.observe([this](const OnSeedsRegenerated &e) {
+        terrainSeed = e.seeds.world;
+        textures.evictProceduralExcept(terrainSeed);
+    }));
 }
 void Renderer::upload(Coord c, const Mesh &mesh) {
     tiles.try_emplace(c, gl).first->second.uploadWelded(mesh);
@@ -604,7 +606,11 @@ void Renderer::renderView(const Camera &cam, std::span<const RigidBody> bodies, 
                           double aspect, int radius, bool wire, const Scene *entities) {
     const auto &lighting = entities ? entities->lighting : defaultLighting;
     const auto &lens = entities ? entities->rig.projection : defaultProjection;
-    std::erase_if(assets, [](const auto &entry) { return entry.first.mesh.use_count() == 1; });
+    std::erase_if(assets, [](const auto &entry) {
+        return entry.first.mesh.use_count() == 1 ||
+               (entry.first.uvs && entry.first.uvs.use_count() == 1) ||
+               (entry.first.skin && entry.first.skin.use_count() == 1);
+    });
     textures.prune();
 
     const auto sun = unit(lighting.sunDirection);
@@ -833,6 +839,8 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
     // 4. Draw dynamic sky at z = 1.0 with GL_LEQUAL so opaque pixels skip sky shading via Early-Z.
+    if (useClipPlane)
+        glDisable(ClipDistance0);
     glDisable(GL_CULL_FACE);
     glFrontFace(GL_CCW);
     glDepthFunc(GL_LEQUAL);
@@ -860,6 +868,9 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
     gl.Uniform1i(skyLocs.nightStars, lighting.nightStars ? 1 : 0);
     skyTriangle.draw();
 
+    if (useClipPlane)
+        glEnable(ClipDistance0);
+
     // 5. Back-to-front sorted Translucent PBR pass (stained glass, water depth, additive holograms).
     if (!wire && (!translucentItems.empty() || !translucentSkinnedItems.empty())) {
         glDepthFunc(GL_LESS);
@@ -883,6 +894,8 @@ void Renderer::renderPass(const Camera &cam, Vec3 forward, Vec3 right,
     if (useClipPlane)
         glDisable(ClipDistance0);
 
+    glDisable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
     glDisable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_TRUE);
@@ -1298,47 +1311,60 @@ void Renderer::drawGeometry(const Camera &cam, std::span<const RigidBody> bodies
         if (skipPlanar && isWater)
             continue;
         GpuMesh &gpu = ensureAsset(im.asset, im.uvs);
-        BatchKey key = buildBatchKey(gpu, mat, forcePbr, im.doubleSided, false, depthPass);
         double maxDistSq =
             (depthMode == 1 ? double(im.shadowMaxDistance) : double(im.maxDrawDistance));
         maxDistSq *= maxDistSq;
 
-        std::size_t batchStart = instanceScratch.size();
-        double minDistSq = 1e18;
-        for (const auto &cluster : cache.clusters) {
-            Vec3 cRel = cluster.center - cam.position;
-            if (depthMode == 1) {
-                if (!visibleInShadow(cRel, cluster.radius))
-                    continue;
-            } else if (frustum && !frustum->containsSphere(cRel, cluster.radius)) {
-                if (stats && recordStats && !depthPass)
-                    stats->culledEntities += unsigned(cluster.count);
-                continue;
-            }
-            for (std::size_t k = cluster.start; k < cluster.start + cluster.count; ++k) {
-                const auto &inst = cache.items[k];
-                Vec3 rel = inst.world.position - cam.position;
-                double d2 = dot(rel, rel);
-                if (maxDistSq > 0. && d2 > maxDistSq) {
-                    if (stats && recordStats && !depthPass)
-                        ++stats->culledEntities;
-                    continue;
-                }
+        const bool splitWinding = !im.doubleSided && !(mat && mat->doubleSided);
+        bool sawFlipped = false;
+        for (int passFlip = 0; passFlip < (splitWinding ? 2 : 1); ++passFlip) {
+            if (passFlip == 1 && !sawFlipped)
+                break;
+            const bool wantFlip = (passFlip == 1);
+            BatchKey key = buildBatchKey(gpu, mat, forcePbr, im.doubleSided, wantFlip, depthPass);
+            std::size_t batchStart = instanceScratch.size();
+            double minDistSq = 1e18;
+            for (const auto &cluster : cache.clusters) {
+                Vec3 cRel = cluster.center - cam.position;
                 if (depthMode == 1) {
-                    if (!visibleInShadow(rel, inst.boundRadius))
+                    if (!visibleInShadow(cRel, cluster.radius))
                         continue;
-                } else if (frustum && !frustum->containsSphere(rel, inst.boundRadius)) {
-                    if (stats && recordStats && !depthPass)
-                        ++stats->culledEntities;
+                } else if (frustum && !frustum->containsSphere(cRel, cluster.radius)) {
+                    if (passFlip == 0 && stats && recordStats && !depthPass)
+                        stats->culledEntities += unsigned(cluster.count);
                     continue;
                 }
-                appendInstance(inst.world, inst.tint, inst.emission);
-                minDistSq = std::min(minDistSq, d2);
+                for (std::size_t k = cluster.start; k < cluster.start + cluster.count; ++k) {
+                    const auto &inst = cache.items[k];
+                    if (splitWinding) {
+                        if (inst.flipped)
+                            sawFlipped = true;
+                        if (inst.flipped != wantFlip)
+                            continue;
+                    }
+                    Vec3 rel = inst.world.position - cam.position;
+                    double d2 = dot(rel, rel);
+                    if (maxDistSq > 0. && d2 > maxDistSq) {
+                        if (passFlip == 0 && stats && recordStats && !depthPass)
+                            ++stats->culledEntities;
+                        continue;
+                    }
+                    if (depthMode == 1) {
+                        if (!visibleInShadow(rel, inst.boundRadius))
+                            continue;
+                    } else if (frustum && !frustum->containsSphere(rel, inst.boundRadius)) {
+                        if (passFlip == 0 && stats && recordStats && !depthPass)
+                            ++stats->culledEntities;
+                        continue;
+                    }
+                    appendInstance(inst.world, inst.tint, inst.emission);
+                    minDistSq = std::min(minDistSq, d2);
+                }
             }
+            if (instanceScratch.size() > batchStart)
+                batchScratch.push_back(
+                    {key, batchStart, instanceScratch.size() - batchStart, minDistSq});
         }
-        if (instanceScratch.size() > batchStart)
-            batchScratch.push_back(
-                {key, batchStart, instanceScratch.size() - batchStart, minDistSq});
     }
 
     if (!depthPass)

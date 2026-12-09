@@ -420,20 +420,36 @@ GLuint TextureCache::getParticleSprite(ParticleSprite kind) {
 GLuint TextureCache::get(const TextureImagePtr &image) {
     if (!image || !image->valid())
         return white;
-    if (auto it = custom.find(image); it != custom.end())
+    std::weak_ptr<const TextureImage> key = image;
+    if (auto it = custom.find(key); it != custom.end())
         return it->second;
     auto id = upload(*image);
-    custom.emplace(image, id);
+    custom.emplace(std::move(key), id);
     return id;
 }
 void TextureCache::prune() {
     for (auto it = custom.begin(); it != custom.end();) {
-        if (it->first.use_count() == 1) {
+        if (it->first.expired()) {
             glDeleteTextures(1, &it->second);
             it = custom.erase(it);
         } else {
             ++it;
         }
     }
+}
+void TextureCache::evictProceduralExcept(std::uint64_t activeSeed) {
+    auto evict = [&](auto &cache) {
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->first.second != activeSeed) {
+                glDeleteTextures(1, &it->second);
+                it = cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    evict(procedural);
+    evict(proceduralNormal);
+    evict(proceduralHeight);
 }
 } // namespace starta

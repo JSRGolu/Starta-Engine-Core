@@ -1,10 +1,14 @@
 #include "scene/SceneSerializer.hpp"
+#include "assets/AssetPaths.hpp"
 #include "mesh/PrimitiveFactory.hpp"
 #include "scene/Scene.hpp"
+#include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <unordered_map>
@@ -34,17 +38,42 @@ struct JsonVal {
         return it == o.end() ? nullptr : &it->second;
     }
     double num(const std::string &k, double fb = 0.0) const {
-        if (auto *p = get(k); p && p->isNum())
-            return std::get<double>(p->v);
+        if (auto *p = get(k); p && p->isNum()) {
+            double d = std::get<double>(p->v);
+            return std::isfinite(d) ? d : fb;
+        }
         return fb;
     }
-    float flt(const std::string &k, float fb = 0.f) const { return float(num(k, double(fb))); }
-    int i32(const std::string &k, int fb = 0) const { return int(std::llround(num(k, double(fb)))); }
+    float flt(const std::string &k, float fb = 0.f) const {
+        double d = num(k, double(fb));
+        if (!std::isfinite(d))
+            return fb;
+        double clamped = std::clamp(d, double(std::numeric_limits<float>::lowest()),
+                                    double(std::numeric_limits<float>::max()));
+        return float(clamped);
+    }
+    int i32(const std::string &k, int fb = 0) const {
+        double d = num(k, double(fb));
+        if (!std::isfinite(d))
+            return fb;
+        double clamped = std::clamp(d, double(std::numeric_limits<int>::min()),
+                                    double(std::numeric_limits<int>::max()));
+        return int(std::llround(clamped));
+    }
     std::uint32_t u32(const std::string &k, std::uint32_t fb = 0) const {
-        return std::uint32_t(std::llround(std::max(0.0, num(k, double(fb)))));
+        double d = num(k, double(fb));
+        if (!std::isfinite(d))
+            return fb;
+        double clamped = std::clamp(d, 0.0, double(std::numeric_limits<std::uint32_t>::max()));
+        return std::uint32_t(std::llround(clamped));
     }
     std::uint64_t u64(const std::string &k, std::uint64_t fb = 0) const {
-        return std::uint64_t(std::llround(std::max(0.0, num(k, double(fb)))));
+        double d = num(k, double(fb));
+        if (!std::isfinite(d) || d < 0.0)
+            return fb;
+        constexpr double maxSafe = 9007199254740991.0; // 2^53 - 1
+        double clamped = std::min(d, maxSafe);
+        return std::uint64_t(std::llround(clamped));
     }
     bool flag(const std::string &k, bool fb = false) const {
         if (auto *p = get(k); p && p->isBool())
@@ -688,8 +717,8 @@ SceneLoadResult deserialize(std::string_view json, Scene &scene, bool clearExist
                 pt.playing = ptj->flag("playing", true);
                 pt.worldSpace = ptj->flag("worldSpace", true);
                 pt.stretchWithVelocity = ptj->flag("stretchWithVelocity", false);
-                pt.rate = ptj->flt("rate", 35.f);
-                pt.maxParticles = ptj->u32("maxParticles", 256);
+                pt.rate = std::clamp(ptj->flt("rate", 35.f), 0.f, 50000.f);
+                pt.maxParticles = std::clamp(ptj->u32("maxParticles", 256), 1u, 100000u);
                 pt.shapeExtents = ptj->vec3("shapeExtents", pt.shapeExtents);
                 pt.direction = ptj->vec3("direction", pt.direction);
                 pt.lifetimeMin = ptj->flt("lifetimeMin", pt.lifetimeMin);
@@ -717,9 +746,10 @@ SceneLoadResult deserialize(std::string_view json, Scene &scene, bool clearExist
             if (const auto *trj = item.get("trail"); trj && trj->isObj()) {
                 TrailComponent tr;
                 tr.emitting = trj->flag("emitting", true);
-                tr.lifetime = trj->flt("lifetime", tr.lifetime);
-                tr.minVertexDistance = trj->flt("minVertexDistance", tr.minVertexDistance);
-                tr.maxPoints = trj->u32("maxPoints", tr.maxPoints);
+                tr.lifetime = std::clamp(trj->flt("lifetime", tr.lifetime), 0.01f, 3600.f);
+                tr.minVertexDistance =
+                    std::clamp(trj->flt("minVertexDistance", tr.minVertexDistance), 0.001f, 1000.f);
+                tr.maxPoints = std::clamp(trj->u32("maxPoints", tr.maxPoints), 2u, 4096u);
                 tr.widthStart = trj->flt("widthStart", tr.widthStart);
                 tr.widthEnd = trj->flt("widthEnd", tr.widthEnd);
                 tr.colorStart = trj->vec3("colorStart", tr.colorStart);
@@ -769,12 +799,24 @@ bool saveFile(const std::string &path, const Scene &scene) {
 SceneLoadResult loadFile(const std::string &path, Scene &scene, bool clearExisting) {
     if (path.empty())
         return {false, 0, "Empty scene path"};
-    std::ifstream in(path);
+    auto fsPath = AssetPaths::utf8ToPath(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fsPath, ec) || ec)
+        return {false, 0, "Could not open scene file: " + path};
+    auto fsz = std::filesystem::file_size(fsPath, ec);
+    constexpr std::uintmax_t kMaxSceneBytes = 64ull * 1024ull * 1024ull;
+    if (ec || fsz > kMaxSceneBytes)
+        return {false, 0, "Scene file exceeds size limit: " + path};
+    std::ifstream in(fsPath, std::ios::binary);
     if (!in)
         return {false, 0, "Could not open scene file: " + path};
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return deserialize(ss.str(), scene, clearExisting);
+    std::string text(static_cast<std::size_t>(fsz), '\0');
+    if (fsz > 0 && !in.read(text.data(), static_cast<std::streamsize>(fsz)))
+        return {false, 0, "Could not read scene file: " + path};
+    if (text.size() >= 3 && std::uint8_t(text[0]) == 0xEF && std::uint8_t(text[1]) == 0xBB &&
+        std::uint8_t(text[2]) == 0xBF)
+        text.erase(0, 3);
+    return deserialize(text, scene, clearExisting);
 }
 
 } // namespace starta::SceneSerializer

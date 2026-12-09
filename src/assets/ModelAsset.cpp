@@ -9,6 +9,8 @@ void ModelAsset::recomputeBounds() {
     bool any = false;
     Vec3 lo{}, hi{};
     auto include = [&](Vec3 p) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            return;
         if (!any) {
             lo = hi = p;
             any = true;
@@ -21,11 +23,15 @@ void ModelAsset::recomputeBounds() {
             hi.z = std::max(hi.z, p.z);
         }
     };
-    for (auto &sm : subMeshes) {
+    std::vector<bool> subMeshHasBounds(subMeshes.size(), false);
+    for (size_t si = 0; si < subMeshes.size(); ++si) {
+        auto &sm = subMeshes[si];
         bool smAny = false;
         Vec3 sLo{}, sHi{};
         if (sm.mesh) {
             for (const auto &v : *sm.mesh) {
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+                    continue;
                 Vec3 p{v.x, v.y, v.z};
                 if (!smAny) {
                     sLo = sHi = p;
@@ -42,36 +48,64 @@ void ModelAsset::recomputeBounds() {
         }
         sm.boundsMin = sLo;
         sm.boundsMax = sHi;
+        subMeshHasBounds[si] = smAny;
     }
-    // Compute world bounds across all nodes.
+    // Compute world bounds iteratively across all nodes (immune to cycles & deep hierarchies).
     std::vector<WorldTransform> world(nodes.size());
-    std::vector<bool> ready(nodes.size(), false);
-    auto resolve = [&](auto &&self, size_t idx) -> WorldTransform {
-        if (ready[idx])
-            return world[idx];
+    std::vector<std::uint8_t> state(nodes.size(), 0); // 0=unvisited, 1=visiting, 2=done
+    std::vector<size_t> chain;
+    auto localOf = [&](size_t idx) -> WorldTransform {
         const auto &n = nodes[idx];
         TransformComponent tc;
         tc.position = n.position;
         tc.orientation = n.rotation;
         tc.scale = n.scale;
-        WorldTransform local = tc.toWorld();
-        if (n.parentIndex >= 0 && size_t(n.parentIndex) < nodes.size())
-            world[idx] = WorldTransform::compose(self(self, size_t(n.parentIndex)), local);
-        else
-            world[idx] = local;
-        ready[idx] = true;
-        return world[idx];
+        return tc.toWorld();
     };
+    for (size_t start = 0; start < nodes.size(); ++start) {
+        if (state[start] == 2)
+            continue;
+        chain.clear();
+        size_t cur = start;
+        bool cycle = false;
+        while (true) {
+            if (state[cur] == 2)
+                break;
+            if (state[cur] == 1) {
+                cycle = true;
+                break;
+            }
+            state[cur] = 1;
+            chain.push_back(cur);
+            int p = nodes[cur].parentIndex;
+            if (p < 0 || size_t(p) >= nodes.size())
+                break;
+            cur = size_t(p);
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            size_t idx = *it;
+            WorldTransform local = localOf(idx);
+            int p = nodes[idx].parentIndex;
+            if (!cycle && p >= 0 && size_t(p) < nodes.size() && state[size_t(p)] == 2)
+                world[idx] = WorldTransform::compose(world[size_t(p)], local);
+            else
+                world[idx] = local;
+            state[idx] = 2;
+        }
+    }
     if (nodes.empty()) {
-        for (const auto &sm : subMeshes) {
-            include(sm.boundsMin);
-            include(sm.boundsMax);
+        for (size_t si = 0; si < subMeshes.size(); ++si) {
+            if (!subMeshHasBounds[si])
+                continue;
+            include(subMeshes[si].boundsMin);
+            include(subMeshes[si].boundsMax);
         }
     } else {
         for (size_t i = 0; i < nodes.size(); ++i) {
-            WorldTransform wt = resolve(resolve, i);
+            const WorldTransform &wt = world[i];
             for (int smIdx : nodes[i].subMeshes) {
-                if (smIdx < 0 || size_t(smIdx) >= subMeshes.size())
+                if (smIdx < 0 || size_t(smIdx) >= subMeshes.size() ||
+                    !subMeshHasBounds[size_t(smIdx)])
                     continue;
                 const auto &sm = subMeshes[size_t(smIdx)];
                 Vec3 corners[2] = {sm.boundsMin, sm.boundsMax};
@@ -85,7 +119,14 @@ void ModelAsset::recomputeBounds() {
     }
     boundsMin = lo;
     boundsMax = hi;
-    boundingRadius = any ? std::max(length(lo), length(hi)) : 1.;
+    if (any) {
+        Vec3 ext{std::max(std::abs(lo.x), std::abs(hi.x)),
+                 std::max(std::abs(lo.y), std::abs(hi.y)),
+                 std::max(std::abs(lo.z), std::abs(hi.z))};
+        boundingRadius = length(ext);
+    } else {
+        boundingRadius = 1.;
+    }
 }
 
 Entity &ModelAsset::spawnInto(Scene &scene, std::string name, Vec3 position) const {
@@ -139,10 +180,15 @@ Entity &ModelAsset::spawnInto(Scene &scene, std::string name, Vec3 position) con
             if (!ne)
                 continue;
             int p = nodes[i].parentIndex;
-            if (p >= 0 && size_t(p) < nodeIds.size() && nodeIds[size_t(p)] != 0)
-                ne->setParent(nodeIds[size_t(p)]);
-            else
+            if (p >= 0 && size_t(p) < nodeIds.size() && size_t(p) != i && nodeIds[size_t(p)] != 0) {
+                try {
+                    ne->setParent(nodeIds[size_t(p)]);
+                } catch (const std::invalid_argument &) {
+                    ne->setParent(rootId);
+                }
+            } else {
                 ne->setParent(rootId);
+            }
         }
         // Third pass: attach sub-meshes to their owning nodes.
         for (size_t i = 0; i < nodes.size(); ++i) {

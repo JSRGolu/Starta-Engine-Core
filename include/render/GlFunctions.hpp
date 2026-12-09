@@ -1,4 +1,12 @@
 #pragma once
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
 #include <SFML/OpenGL.hpp>
 #include <SFML/Window/Context.hpp>
 #include <cstddef>
@@ -13,7 +21,9 @@ namespace starta {
 class GlFunctions {
     template <class T> static T load(const char *name) {
         auto address = sf::Context::getFunction(name);
-        if (!address) {
+        auto bits = reinterpret_cast<std::uintptr_t>(address);
+        if (!address || bits == 1 || bits == 2 || bits == 3 ||
+            bits == ~static_cast<std::uintptr_t>(0)) {
             throw std::runtime_error(std::string("Missing OpenGL procedure: ") + name);
         }
         return reinterpret_cast<T>(address);
@@ -93,7 +103,8 @@ inline constexpr GLenum FramebufferTarget = 0x8D40, ReadFramebuffer = 0x8CA8,
                         ReadFramebufferBinding = 0x8CAA, RenderbufferTarget = 0x8D41,
                         RenderbufferBinding = 0x8CA7, ColorAttachment0 = 0x8CE0,
                         DepthAttachment = 0x8D00, FramebufferComplete = 0x8CD5,
-                        DepthComponent24 = 0x81A6, Rgba16F = 0x881A, HalfFloat = 0x140B,
+                        DepthComponent24 = 0x81A6, Rgba16F = 0x881A, Rg16F = 0x822F, Rg = 0x8227,
+                        HalfFloat = 0x140B,
                         Srgb8Alpha8 = 0x8C43, R8 = 0x8229,
                         MaxSamples = 0x8D57, ClampToEdge = 0x812F, Texture0 = 0x84C0,
                         TextureCubeMap = 0x8513, TextureCubeMapPositiveX = 0x8515,

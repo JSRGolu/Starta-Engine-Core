@@ -6,7 +6,6 @@ namespace starta {
 namespace {
 
 double &axisComp(Vec3 &v, int a) { return a == 0 ? v.x : (a == 1 ? v.y : v.z); }
-double axisComp(const Vec3 &v, int a) { return a == 0 ? v.x : (a == 1 ? v.y : v.z); }
 
 /// Exact ray intersection against an upright sphere or capsule (radius > 0, segment >= 0).
 std::optional<SweepHit> rayVsInflatedCapsule(Entity *e, Vec3 center, double totalRadius,
@@ -509,6 +508,10 @@ std::vector<Entity *> PhysicsEngine::overlapBox(const Scene &s, Vec3 center, Vec
                                                 Quat orientation, const Entity *ignore,
                                                 bool triggers, std::uint32_t layerMask) const {
     std::vector<Entity *> hits;
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+        !std::isfinite(half.x) || !std::isfinite(half.y) || !std::isfinite(half.z) ||
+        half.x < 0.0 || half.y < 0.0 || half.z < 0.0)
+        return hits;
     RigidBody probe;
     probe.shape = Shape::Box;
     probe.position = center;

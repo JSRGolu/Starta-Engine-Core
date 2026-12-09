@@ -18,10 +18,21 @@ class Scene {
     using Pair = std::pair<std::uint64_t, std::uint64_t>;
     using Contacts = std::map<Pair, bool>; // pair -> wasTrigger
     std::vector<std::unique_ptr<Entity>> objects;
+    std::vector<std::unique_ptr<Entity>> deferredRelease;
     std::unordered_map<std::uint64_t, std::size_t> idIndex;
     Contacts previous;
     std::uint64_t next = 1;
+    std::uint64_t sceneGeneration = 0;
+    std::uint32_t dispatchDepth = 0;
     FixedClock clock;
+    struct DispatchScope {
+        Scene &scene;
+        explicit DispatchScope(Scene &s) : scene(s) { ++scene.dispatchDepth; }
+        ~DispatchScope() {
+            if (--scene.dispatchDepth == 0)
+                scene.deferredRelease.clear();
+        }
+    };
     void startScripts();
     void fixed(double);
     void simulate(double);

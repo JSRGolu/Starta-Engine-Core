@@ -9,19 +9,31 @@
 #include <memory>
 namespace starta {
 /// Lock-free Single-Producer Single-Consumer ring buffer for hard real-time audio messaging.
+/// Padded to 128 bytes to avoid false sharing on Apple Silicon (M1-M4) and x86_64 alike.
 template <class T, std::size_t Capacity> class SpscQueue {
     static_assert((Capacity & (Capacity - 1)) == 0, "SpscQueue capacity must be power of two");
+    static constexpr std::size_t kCacheLine = 128;
     std::array<T, Capacity> ring{};
-    alignas(64) std::atomic<std::size_t> head{0};
-    alignas(64) std::atomic<std::size_t> tail{0};
+    alignas(kCacheLine) std::atomic<std::size_t> head{0};
+    alignas(kCacheLine) std::atomic<std::size_t> tail{0};
+    alignas(kCacheLine) char tailPad_[1]{};
 
   public:
-    bool push(T item) {
+    bool push(T &&item) {
         std::size_t h = head.load(std::memory_order_relaxed);
         std::size_t next = (h + 1) & (Capacity - 1);
         if (next == tail.load(std::memory_order_acquire))
             return false;
         ring[h] = std::move(item);
+        head.store(next, std::memory_order_release);
+        return true;
+    }
+    bool push(const T &item) {
+        std::size_t h = head.load(std::memory_order_relaxed);
+        std::size_t next = (h + 1) & (Capacity - 1);
+        if (next == tail.load(std::memory_order_acquire))
+            return false;
+        ring[h] = item;
         head.store(next, std::memory_order_release);
         return true;
     }
@@ -126,22 +138,31 @@ class AudioMixer {
         bool muted = false;
     };
 
-    const std::uint32_t sampleRate_;
-    SpscQueue<Command, 512> commands_;
-    SpscQueue<AudioClipPtr, 512> retiredClips_;
+    struct State {
+        SpscQueue<Command, 512> commands;
+        SpscQueue<AudioClipPtr, 512> retiredClips;
+        std::array<AudioClipPtr, maxVoices> deferredRetire{};
+        std::size_t deferredRetireCount = 0;
 
-    std::array<Voice, maxVoices> voices_{};
-    std::array<BusState, audioBusCount> buses_{};
-    AudioListenerState listener_{};
-    StereoReverb reverb_;
-    SoftLimiter limiter_;
-    std::uint64_t nextHandle_{1};
-    std::uint64_t voiceOrder_{1};
+        std::array<Voice, maxVoices> voices{};
+        std::array<BusState, audioBusCount> buses{};
+        AudioListenerState listener{};
+        StereoReverb reverb;
+        SoftLimiter limiter;
+        std::uint64_t nextHandle{1};
+        std::uint64_t voiceOrder{1};
+
+        explicit State(std::uint32_t sr) : reverb(float(sr)), limiter(float(sr)) {}
+    };
+
+    const std::uint32_t sampleRate_;
+    std::unique_ptr<State> state_;
 
     std::atomic<std::uint32_t> statVoices_{0};
     std::atomic<float> statPeak_{0.f};
     std::atomic<float> statDspUs_{0.f};
 
+    void flushDeferredRetire();
     void retireClip(AudioClipPtr &clip);
     void drainCommands();
     Voice *findVoice(std::uint64_t handle);

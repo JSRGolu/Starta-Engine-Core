@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 namespace starta {
 enum class AudioBus : std::uint8_t { Master = 0, Sfx = 1, Music = 2, Ambience = 3, Ui = 4 };
 inline constexpr std::size_t audioBusCount = 5;
@@ -18,8 +19,11 @@ inline const char *reverbPresetName(ReverbPreset p) {
     return names[std::min<std::size_t>(std::size_t(p), 4)];
 }
 
-/// Flush tiny denormals to zero to prevent x86/ARM subnormal stalls in recursive IIR filters.
-inline float flushDenormal(float x) { return std::abs(x) < 1e-20f ? 0.f : x; }
+/// Flush tiny denormals and non-finite values (NaN/Inf) to zero to prevent subnormal stalls
+/// and permanent IIR/reverb NaN lockups.
+inline float flushDenormal(float x) {
+    return (std::isfinite(x) && std::abs(x) >= 1e-20f) ? x : 0.f;
+}
 
 /// Transposed Direct Form II stereo biquad filter (zero allocations).
 struct StereoBiquad {
@@ -34,7 +38,8 @@ struct StereoBiquad {
         b1 = b2 = a1 = a2 = 0.f;
     }
     void setLowPass(float cutoffHz, float q, float sampleRate) {
-        if (cutoffHz <= 0.f || cutoffHz >= sampleRate * 0.45f) {
+        if (!std::isfinite(cutoffHz) || !std::isfinite(q) || !std::isfinite(sampleRate) ||
+            sampleRate <= 0.f || cutoffHz <= 0.f || cutoffHz >= sampleRate * 0.45f) {
             bypass();
             return;
         }
@@ -72,7 +77,8 @@ struct StereoOnePole {
 
     void reset() { yL = yR = 0.f; }
     void setCutoff(float cutoffHz, float sampleRate) {
-        if (cutoffHz >= sampleRate * 0.42f || cutoffHz <= 0.f) {
+        if (!std::isfinite(cutoffHz) || !std::isfinite(sampleRate) || sampleRate <= 0.f ||
+            cutoffHz >= sampleRate * 0.42f || cutoffHz <= 0.f) {
             alpha = 1.f;
             return;
         }
@@ -95,19 +101,22 @@ struct StereoOnePole {
 };
 
 /// Built-in Schroeder/Freeverb algorithmic stereo reverb (8 damped comb filters + 4 series
-/// all-pass diffusers per channel, fixed pre-allocated delay lines, zero runtime allocations).
+/// all-pass diffusers per channel, constructor-allocated delay lines, zero runtime allocations).
 class StereoReverb {
     static constexpr std::size_t numCombs = 8;
     static constexpr std::size_t numAllpass = 4;
-    static constexpr std::size_t maxCombLen = 1900;
-    static constexpr std::size_t maxApLen = 700;
 
     struct Comb {
-        std::array<float, maxCombLen> buf{};
-        std::size_t len = 1000, pos = 0;
+        std::vector<float> buf;
+        std::size_t pos = 0;
         float filterStore = 0.f;
+        void resize(std::size_t n) {
+            buf.assign(std::max<std::size_t>(1, n), 0.f);
+            filterStore = 0.f;
+            pos = 0;
+        }
         void clear() {
-            buf.fill(0.f);
+            std::fill(buf.begin(), buf.end(), 0.f);
             filterStore = 0.f;
             pos = 0;
         }
@@ -115,23 +124,27 @@ class StereoReverb {
             float out = buf[pos];
             filterStore = flushDenormal(out * damp2 + filterStore * damp1);
             buf[pos] = flushDenormal(in + filterStore * feedback);
-            if (++pos >= len)
+            if (++pos >= buf.size())
                 pos = 0;
             return out;
         }
     };
     struct AllPass {
-        std::array<float, maxApLen> buf{};
-        std::size_t len = 300, pos = 0;
+        std::vector<float> buf;
+        std::size_t pos = 0;
+        void resize(std::size_t n) {
+            buf.assign(std::max<std::size_t>(1, n), 0.f);
+            pos = 0;
+        }
         void clear() {
-            buf.fill(0.f);
+            std::fill(buf.begin(), buf.end(), 0.f);
             pos = 0;
         }
         float process(float in) {
             float delayed = buf[pos];
             float out = -in + delayed;
             buf[pos] = flushDenormal(in + delayed * 0.5f);
-            if (++pos >= len)
+            if (++pos >= buf.size())
                 pos = 0;
             return out;
         }
@@ -144,19 +157,24 @@ class StereoReverb {
 
   public:
     explicit StereoReverb(float sampleRate = 48000.f) {
-        // Classic mutually prime Freeverb tunings scaled cleanly from 44.1 kHz to sampleRate.
+        // Classic mutually prime Freeverb tunings scaled cleanly from 44.1 kHz to sampleRate
+        // (supports 8 kHz through 384 kHz without clamping stereo spread).
         constexpr std::size_t baseCombs[numCombs] = {1116, 1188, 1277, 1356,
                                                      1422, 1491, 1557, 1617};
         constexpr std::size_t baseAp[numAllpass] = {556, 441, 341, 225};
-        const double scale = double(sampleRate) / 44100.0;
-        const std::size_t spread = std::size_t(std::lround(23.0 * scale));
+        const double sr = std::isfinite(sampleRate) ? std::clamp(double(sampleRate), 8000.0, 384000.0)
+                                                    : 48000.0;
+        const double scale = sr / 44100.0;
+        const std::size_t spread = std::max<std::size_t>(1, std::size_t(std::lround(23.0 * scale)));
         for (std::size_t i = 0; i < numCombs; ++i) {
-            combL[i].len = std::min(maxCombLen - 1, std::size_t(std::lround(baseCombs[i] * scale)));
-            combR[i].len = std::min(maxCombLen - 1, combL[i].len + spread);
+            std::size_t lenL = std::max<std::size_t>(16, std::size_t(std::lround(baseCombs[i] * scale)));
+            combL[i].resize(lenL);
+            combR[i].resize(lenL + spread);
         }
         for (std::size_t i = 0; i < numAllpass; ++i) {
-            apL[i].len = std::min(maxApLen - 1, std::size_t(std::lround(baseAp[i] * scale)));
-            apR[i].len = std::min(maxApLen - 1, apL[i].len + spread);
+            std::size_t lenL = std::max<std::size_t>(8, std::size_t(std::lround(baseAp[i] * scale)));
+            apL[i].resize(lenL);
+            apR[i].resize(lenL + spread);
         }
         setPreset(ReverbPreset::None);
     }
@@ -243,8 +261,9 @@ class SoftLimiter {
 
   public:
     explicit SoftLimiter(float sampleRate = 48000.f) {
-        attackCoeff = 1.f - std::exp(-1.f / (0.0015f * sampleRate));  // 1.5 ms attack
-        releaseCoeff = 1.f - std::exp(-1.f / (0.085f * sampleRate));  // 85 ms release
+        float sr = (std::isfinite(sampleRate) && sampleRate > 0.f) ? sampleRate : 48000.f;
+        attackCoeff = 1.f - std::exp(-1.f / (0.0015f * sr));  // 1.5 ms attack
+        releaseCoeff = 1.f - std::exp(-1.f / (0.085f * sr));  // 85 ms release
     }
     void reset() { env = 0.f; }
     void process(float &l, float &r) {
@@ -254,7 +273,7 @@ class SoftLimiter {
             r = 0.f;
         float peak = std::max(std::abs(l), std::abs(r));
         float coeff = peak > env ? attackCoeff : releaseCoeff;
-        env += coeff * (peak - env);
+        env = flushDenormal(env + coeff * (peak - env));
         constexpr float thresh = 0.84f;
         float gain = env > thresh ? (thresh / env) : 1.f;
         l *= gain;

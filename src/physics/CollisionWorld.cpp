@@ -144,7 +144,7 @@ std::optional<Contact> obbPair(const RigidBody &a, const RigidBody &b) {
 
     auto tryAxis = [&](Vec3 axis, double projDelta, double rA, double rB, double bias) -> bool {
         double overlap = (rA + rB) - std::abs(projDelta);
-        if (overlap <= 0.0)
+        if (!(overlap > 0.0) || !std::isfinite(overlap))
             return false;
         double score = overlap * bias;
         if (score < bestScore) {
@@ -189,6 +189,8 @@ std::optional<Contact> obbPair(const RigidBody &a, const RigidBody &b) {
         }
     }
 
+    if (!std::isfinite(minDepth))
+        return {};
     return Contact{unit(bestAxis, {0, 1, 0}), minDepth};
 }
 

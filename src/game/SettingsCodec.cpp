@@ -1,6 +1,9 @@
 #include "game/SettingsCodec.hpp"
+#include "assets/AssetPaths.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -25,7 +28,12 @@ bool parseBool(std::string_view v, bool fallback) {
 
 float parseFloat(std::string_view v, float fallback) {
     try {
-        return std::stof(std::string(v));
+        std::size_t pos = 0;
+        std::string s(v);
+        float out = std::stof(s, &pos);
+        if (pos != s.size() || !std::isfinite(out))
+            return fallback;
+        return out;
     } catch (...) {
         return fallback;
     }
@@ -33,7 +41,12 @@ float parseFloat(std::string_view v, float fallback) {
 
 int parseInt(std::string_view v, int fallback) {
     try {
-        return std::stoi(std::string(v));
+        std::size_t pos = 0;
+        std::string s(v);
+        int out = std::stoi(s, &pos);
+        if (pos != s.size())
+            return fallback;
+        return out;
     } catch (...) {
         return fallback;
     }
@@ -160,12 +173,24 @@ bool loadFile(const std::string &path, GraphicsSettings &gfx, SettingsAudioState
               InputMap &bindings) {
     if (path.empty())
         return false;
-    std::ifstream in(path);
+    auto fsPath = AssetPaths::utf8ToPath(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fsPath, ec) || ec)
+        return false;
+    auto fsz = std::filesystem::file_size(fsPath, ec);
+    constexpr std::uintmax_t kMaxSettingsBytes = 1024ull * 1024ull;
+    if (ec || fsz > kMaxSettingsBytes)
+        return false;
+    std::ifstream in(fsPath, std::ios::binary);
     if (!in)
         return false;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return parse(ss.str(), gfx, audio, bindings);
+    std::string text(static_cast<std::size_t>(fsz), '\0');
+    if (fsz > 0 && !in.read(text.data(), static_cast<std::streamsize>(fsz)))
+        return false;
+    if (text.size() >= 3 && std::uint8_t(text[0]) == 0xEF && std::uint8_t(text[1]) == 0xBB &&
+        std::uint8_t(text[2]) == 0xBF)
+        text.erase(0, 3);
+    return parse(text, gfx, audio, bindings);
 }
 
 bool saveFile(const std::string &path, const GraphicsSettings &gfx, const SettingsAudioState &audio,

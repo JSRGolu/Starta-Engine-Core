@@ -1,14 +1,40 @@
+#include "assets/AssetPaths.hpp"
 #include "assets/ModelLoader.hpp"
 #include "assets/TextureLoader.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 namespace starta {
 namespace {
+
+constexpr std::size_t kMaxObjFileBytes = 256ull * 1024ull * 1024ull;
+constexpr std::size_t kMaxObjVertices = 16'000'000;
+
+float clampFinite(float v, float lo, float hi, float def) {
+    if (!std::isfinite(v))
+        return def;
+    return std::clamp(v, lo, hi);
+}
+
+std::string_view stripUtf8Bom(std::string_view s) {
+    if (s.size() >= 3 && std::uint8_t(s[0]) == 0xEF && std::uint8_t(s[1]) == 0xBB &&
+        std::uint8_t(s[2]) == 0xBF)
+        s.remove_prefix(3);
+    return s;
+}
 
 std::string trim(std::string_view sv) {
     std::size_t s = 0, e = sv.size();
@@ -26,15 +52,21 @@ std::string toLower(std::string s) {
 }
 
 bool readFileText(const std::filesystem::path &path, std::string &out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+        return false;
+    auto fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz == 0 || fsz > kMaxObjFileBytes)
+        return false;
+    std::ifstream in(path, std::ios::binary);
     if (!in)
         return false;
-    auto sz = in.tellg();
-    if (sz <= 0)
+    try {
+        out.resize(static_cast<std::size_t>(fsz));
+    } catch (const std::bad_alloc &) {
         return false;
-    out.resize(static_cast<std::size_t>(sz));
-    in.seekg(0);
-    return bool(in.read(out.data(), sz));
+    }
+    return bool(in.read(out.data(), static_cast<std::streamsize>(fsz)));
 }
 
 inline void skipSpaces(const char *&p, const char *end) {
@@ -58,9 +90,11 @@ inline bool parseDoubleFast(const char *&p, const char *end, double &out) {
         p = start;
         return false;
     }
+    bool anyDigit = false;
     double val = 0.;
     while (p < end && *p >= '0' && *p <= '9') {
         val = val * 10. + double(*p - '0');
+        anyDigit = true;
         ++p;
     }
     if (p < end && *p == '.') {
@@ -69,8 +103,13 @@ inline bool parseDoubleFast(const char *&p, const char *end, double &out) {
         while (p < end && *p >= '0' && *p <= '9') {
             val += double(*p - '0') * scale;
             scale *= 0.1;
+            anyDigit = true;
             ++p;
         }
+    }
+    if (!anyDigit) {
+        p = start;
+        return false;
     }
     if (p < end && (*p == 'e' || *p == 'E')) {
         ++p;
@@ -83,12 +122,19 @@ inline bool parseDoubleFast(const char *&p, const char *end, double &out) {
         }
         int expVal = 0;
         while (p < end && *p >= '0' && *p <= '9') {
-            expVal = expVal * 10 + (*p - '0');
+            if (expVal < 10000)
+                expVal = expVal * 10 + (*p - '0');
             ++p;
         }
-        val *= std::pow(10.0, expSign * expVal);
+        if (val != 0.)
+            val *= std::pow(10.0, expSign * expVal);
     }
-    out = neg ? -val : val;
+    double signedVal = neg ? -val : val;
+    if (!std::isfinite(signedVal)) {
+        p = start;
+        return false;
+    }
+    out = signedVal;
     return true;
 }
 
@@ -103,13 +149,27 @@ inline int parseIntFast(const char *&p, const char *end, bool &ok) {
     } else if (*p == '+') {
         ++p;
     }
-    int v = 0;
+    std::int64_t v = 0;
+    bool overflow = false;
     while (p < end && *p >= '0' && *p <= '9') {
-        v = v * 10 + (*p - '0');
+        if (!overflow) {
+            v = v * 10 + (*p - '0');
+            if (v > std::int64_t(INT_MAX) + 1)
+                overflow = true;
+        }
         ++p;
         ok = true;
     }
-    return neg ? -v : v;
+    if (!ok || overflow) {
+        ok = false;
+        return 0;
+    }
+    std::int64_t signedV = neg ? -v : v;
+    if (signedV < std::int64_t(INT_MIN) || signedV > std::int64_t(INT_MAX)) {
+        ok = false;
+        return 0;
+    }
+    return int(signedV);
 }
 
 struct MtlTexArg {
@@ -165,10 +225,11 @@ void parseMtlText(std::string_view mtlText, const std::filesystem::path &baseDir
         std::string key = rel + (srgb ? "|s" : "|l");
         if (auto it = texMemo.find(key); it != texMemo.end())
             return it->second;
-        std::filesystem::path p = std::filesystem::path(rel);
-        if (p.is_relative() && !baseDir.empty())
-            p = baseDir / p;
-        auto r = srgb ? TextureLoader::loadAlbedo(p, true) : TextureLoader::loadLinear(p, true);
+        auto safePath = AssetPaths::resolveWithin(baseDir, rel, false);
+        if (!safePath)
+            return {};
+        auto r = srgb ? TextureLoader::loadAlbedo(*safePath, true)
+                      : TextureLoader::loadLinear(*safePath, true);
         if (r) {
             texMemo[key] = r.value;
             return r.value;
@@ -177,7 +238,7 @@ void parseMtlText(std::string_view mtlText, const std::filesystem::path &baseDir
     };
 
     std::shared_ptr<MaterialAsset> cur;
-    std::istringstream in{std::string(mtlText)};
+    std::istringstream in{std::string(stripUtf8Bom(mtlText))};
     std::string line;
     while (std::getline(in, line)) {
         if (auto hash = line.find('#'); hash != std::string::npos)
@@ -217,18 +278,18 @@ void parseMtlText(std::string_view mtlText, const std::filesystem::path &baseDir
                 }
             }
         } else if (cmdLow == "pr") {
-            cur->roughness = std::clamp(std::strtof(rest.c_str(), nullptr), .04f, 1.f);
+            cur->roughness = clampFinite(std::strtof(rest.c_str(), nullptr), .04f, 1.f, .82f);
         } else if (cmdLow == "ns") {
-            float ns = std::max(0.f, std::strtof(rest.c_str(), nullptr));
-            cur->roughness = std::clamp(std::sqrt(2.f / (ns + 2.f)), .04f, 1.f);
+            float ns = clampFinite(std::strtof(rest.c_str(), nullptr), 0.f, 1e6f, 0.f);
+            cur->roughness = clampFinite(std::sqrt(2.f / (ns + 2.f)), .04f, 1.f, .82f);
         } else if (cmdLow == "pm") {
-            cur->metallic = std::clamp(std::strtof(rest.c_str(), nullptr), 0.f, 1.f);
+            cur->metallic = clampFinite(std::strtof(rest.c_str(), nullptr), 0.f, 1.f, 0.f);
         } else if (cmdLow == "d") {
-            cur->opacity = std::clamp(std::strtof(rest.c_str(), nullptr), 0.f, 1.f);
+            cur->opacity = clampFinite(std::strtof(rest.c_str(), nullptr), 0.f, 1.f, 1.f);
             if (cur->opacity < 0.999f)
                 cur->alphaMode = AlphaMode::Blend;
         } else if (cmdLow == "tr") {
-            float tr = std::clamp(std::strtof(rest.c_str(), nullptr), 0.f, 1.f);
+            float tr = clampFinite(std::strtof(rest.c_str(), nullptr), 0.f, 1.f, 0.f);
             cur->opacity = 1.f - tr;
             if (cur->opacity < 0.999f)
                 cur->alphaMode = AlphaMode::Blend;
@@ -273,10 +334,15 @@ struct ObjIndex {
 };
 
 inline int resolveObjIdx(int raw, std::size_t count) {
-    if (raw > 0)
-        return raw - 1;
-    if (raw < 0)
-        return int(count) + raw;
+    if (raw > 0) {
+        std::size_t idx = std::size_t(raw - 1);
+        return idx < count && idx <= std::size_t(INT_MAX) ? int(idx) : -1;
+    }
+    if (raw < 0) {
+        std::int64_t idx = std::int64_t(count) + std::int64_t(raw);
+        return idx >= 0 && std::size_t(idx) < count && idx <= std::int64_t(INT_MAX) ? int(idx)
+                                                                                     : -1;
+    }
     return -1;
 }
 
@@ -327,7 +393,7 @@ struct SubBuilder {
 } // namespace
 
 LoadResult<ModelAssetPtr> ModelLoader::load(const std::filesystem::path &path) {
-    std::string ext = toLower(path.extension().string());
+    std::string ext = toLower(AssetPaths::pathToUtf8(path.extension()));
     if (ext == ".obj")
         return loadObj(path);
     if (ext == ".glb" || ext == ".gltf")
@@ -339,13 +405,18 @@ LoadResult<ModelAssetPtr> ModelLoader::load(const std::filesystem::path &path) {
 LoadResult<ModelAssetPtr> ModelLoader::loadObj(const std::filesystem::path &path) {
     std::string text;
     if (!readFileText(path, text))
-        return LoadResult<ModelAssetPtr>::failure("ObjLoader: cannot open '" + path.string() + "'");
+        return LoadResult<ModelAssetPtr>::failure("ObjLoader: cannot open '" +
+                                                  AssetPaths::pathToUtf8(path) + "'");
     return loadObjMemory(text, {}, path.parent_path());
 }
 
 LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
                                                      std::string_view mtlText,
                                                      const std::filesystem::path &baseDir) {
+    objText = stripUtf8Bom(objText);
+    if (objText.size() > kMaxObjFileBytes)
+        return LoadResult<ModelAssetPtr>::failure("ObjLoader: OBJ exceeds maximum allowed size");
+    std::size_t totalVerts = 0;
     // Reserve heuristically from byte size to avoid repeated reallocations on huge 50MB+ meshes.
     const std::size_t estVerts = objText.size() / 96 + 64;
     std::vector<Vec3> positions;
@@ -373,7 +444,10 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
         if (auto it = builderIndex.find(key); it != builderIndex.end())
             return builders[it->second];
         builderIndex[key] = builders.size();
-        builders.push_back(SubBuilder{currentObj, currentMat});
+        SubBuilder sb;
+        sb.name = currentObj;
+        sb.matName = currentMat;
+        builders.push_back(std::move(sb));
         return builders.back();
     };
 
@@ -455,6 +529,10 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
             if (!activeBuilder)
                 activeBuilder = &selectBuilder();
             SubBuilder &sb = *activeBuilder;
+            const std::size_t fanVerts = (poly.size() - 2) * 3;
+            if (totalVerts + fanVerts > kMaxObjVertices)
+                return LoadResult<ModelAssetPtr>::failure("ObjLoader: model exceeds vertex budget");
+            totalVerts += fanVerts;
             for (std::size_t i = 1; i + 1 < poly.size(); ++i) {
                 ObjIndex tri[3] = {poly[0], poly[i], poly[i + 1]};
                 Vec3 p0 = positions[tri[0].v], p1 = positions[tri[1].v], p2 = positions[tri[2].v];
@@ -493,8 +571,9 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
             if (val.empty() || val == "off" || val == "0")
                 smoothGroup = 0;
             else {
-                int parsed = std::atoi(val.c_str());
-                smoothGroup = parsed > 0 ? std::uint32_t(parsed) : 1u;
+                std::uint32_t parsed = 0;
+                auto res = std::from_chars(val.data(), val.data() + val.size(), parsed);
+                smoothGroup = (res.ec == std::errc{} && parsed > 0) ? parsed : 1u;
             }
             continue;
         } else if ((c0 == 'o' || c0 == 'g') && p + 1 < e && (p[1] == ' ' || p[1] == '\t')) {
@@ -513,9 +592,9 @@ LoadResult<ModelAssetPtr> ModelLoader::loadObjMemory(std::string_view objText,
         std::string_view cmd(cmdStart, std::size_t(p - cmdStart));
         if (cmd == "mtllib") {
             std::string rest = trim(std::string_view(p, std::size_t(e - p)));
-            if (!rest.empty() && !baseDir.empty()) {
+            if (auto safePath = AssetPaths::resolveWithin(baseDir, rest, false)) {
                 std::string loaded;
-                if (readFileText(baseDir / rest, loaded))
+                if (readFileText(*safePath, loaded))
                     parseMtlText(loaded, baseDir, materials, texMemo);
             }
         } else if (cmd == "usemtl") {

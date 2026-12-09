@@ -8,12 +8,16 @@ namespace {
 Vec3 sampleVec3(const std::vector<AnimKey<Vec3>> &keys, double t, InterpMode mode, Vec3 fallback) {
     if (keys.empty())
         return fallback;
-    if (keys.size() == 1 || t <= keys.front().time)
+    if (!std::isfinite(t) || keys.size() == 1 || t <= keys.front().time)
         return keys.front().value;
     if (t >= keys.back().time)
         return keys.back().value;
     auto it = std::upper_bound(keys.begin(), keys.end(), t,
                                [](double v, const AnimKey<Vec3> &k) { return v < k.time; });
+    if (it == keys.begin())
+        return keys.front().value;
+    if (it == keys.end())
+        return keys.back().value;
     size_t hi = size_t(it - keys.begin());
     size_t lo = hi - 1;
     if (mode == InterpMode::Step)
@@ -25,12 +29,16 @@ Vec3 sampleVec3(const std::vector<AnimKey<Vec3>> &keys, double t, InterpMode mod
 Quat sampleQuat(const std::vector<AnimKey<Quat>> &keys, double t, InterpMode mode, Quat fallback) {
     if (keys.empty())
         return fallback;
-    if (keys.size() == 1 || t <= keys.front().time)
+    if (!std::isfinite(t) || keys.size() == 1 || t <= keys.front().time)
         return Quat::normalize(keys.front().value);
     if (t >= keys.back().time)
         return Quat::normalize(keys.back().value);
     auto it = std::upper_bound(keys.begin(), keys.end(), t,
                                [](double v, const AnimKey<Quat> &k) { return v < k.time; });
+    if (it == keys.begin())
+        return Quat::normalize(keys.front().value);
+    if (it == keys.end())
+        return Quat::normalize(keys.back().value);
     size_t hi = size_t(it - keys.begin());
     size_t lo = hi - 1;
     if (mode == InterpMode::Step)
@@ -40,11 +48,19 @@ Quat sampleQuat(const std::vector<AnimKey<Quat>> &keys, double t, InterpMode mod
     return Quat::slerp(keys[lo].value, keys[hi].value, u);
 }
 void advanceTime(double &time, double dt, double duration, bool loop) {
-    if (duration <= 1e-9) {
+    if (!std::isfinite(duration) || duration <= 1e-9) {
         time = 0;
         return;
     }
+    if (!std::isfinite(time))
+        time = 0;
+    if (!std::isfinite(dt))
+        return;
     time += dt;
+    if (!std::isfinite(time)) {
+        time = 0;
+        return;
+    }
     if (loop) {
         time = std::fmod(time, duration);
         if (time < 0)
@@ -76,7 +92,8 @@ bool AnimationPlayer::play(std::string_view clipName, bool loop, double blendSec
 bool AnimationPlayer::playIndex(int index, bool loop, double blendSeconds) {
     if (!model || index < 0 || size_t(index) >= model->clips.size())
         return false;
-    if (current.clip >= 0 && blendSeconds > 1e-4 && current.clip != index) {
+    if (current.clip >= 0 && std::isfinite(blendSeconds) && blendSeconds > 1e-4 &&
+        current.clip != index) {
         previous = current;
         blendDuration = blendSeconds;
         blendElapsed = 0;

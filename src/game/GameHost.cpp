@@ -13,10 +13,12 @@
 #include "render/RenderTarget.hpp"
 #include "render/Renderer.hpp"
 #include <array>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 
 namespace starta {
 namespace {
