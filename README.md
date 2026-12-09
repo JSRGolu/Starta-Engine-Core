@@ -60,11 +60,11 @@ Starta provides a fixed-timestep scene runtime, 6-stage linear HDR PBR renderer 
 
 ### Asset Import & Skeletal Animation
 - **3D Model Formats:** Wavefront **`.obj` + `.mtl`** (fast zero-allocation pointer parser with `s 1`/`s off` area-weighted smooth normals and `d`/`Tr` opacity) and **glTF 2.0 (`.glb` / `.gltf`)** (meshes, UVs, PBR textures, `alphaMode`/`alphaCutoff`, node hierarchies, skins, and `STEP`/`LINEAR`/`CUBICSPLINE` animations).
-- **Texture Formats:** **PNG, JPG, TGA, BMP, GIF, PSD** via `TextureLoader` (privately vendored `stb_image`, never exposed in public headers) with enforced sRGB (`loadAlbedo`) vs. linear (`loadLinear`) color spaces.
-- **Skeletal Skinning & Asset Deduplication:** Up to **128 bones** per skinned mesh uploaded via `BoneBlock` UBO (skinned in both color and shadow passes), `AnimationPlayer` with smooth SLERP cross-fading and `findNode(name)` bone attachment, weak-pointer `AssetCache` deduplication (enabling automatic GPU instancing), and bundle-safe `AssetPaths`.
+- **Texture Formats:** **PNG, JPG, TGA, BMP, GIF, PSD** via `TextureLoader` (privately vendored `stb_image` v2.34 with `STBI_NEON` on ARM64, `STBI_MAX_DIMENSIONS` / pixel-budget DoS caps, and RAII cleanup — never exposed in public headers) with enforced sRGB (`loadAlbedo`) vs. linear (`loadLinear`) color spaces.
+- **Skeletal Skinning, Sandboxed Paths & Deduplication:** Up to **128 bones** per skinned mesh uploaded via `BoneBlock` UBO (skinned in both color and shadow passes), `AnimationPlayer` with smooth SLERP cross-fading and `findNode(name)` bone attachment, weak-pointer `AssetCache` deduplication (enabling automatic GPU instancing), DAG/bounds-validated glTF loading, and bundle-safe, traversal-sandboxed `AssetPaths` (`resolveWithin`).
 
 ### Built-in 3D Audio Engine & DSP
-- **100% In-House C++20 DSP:** 64-voice **48 kHz** float32 stereo `AudioMixer` with lock-free SPSC queues, zero heap allocations on the audio thread, 4-point Hermite resampling, micro-ramp click suppression, smart voice stealing, 5 mixing buses (`Master`, `Sfx`, `Music`, `Ambience`, `Ui`), per-voice Biquad filters, 8-comb/4-allpass algorithmic `StereoReverb` (`Room`, `Hall`, `Cave`, `Outdoor`), and a Master soft-knee limiter.
+- **100% In-House C++20 DSP:** 64-voice **48 kHz** (scalable up to 384 kHz) float32 stereo `AudioMixer` with 128-byte cache-line-aligned lock-free SPSC queues, zero heap allocations or `free()` calls on the audio thread, hardware FTZ/DAZ + `NaN`-safe DSP, 4-point Hermite resampling, micro-ramp click suppression, smart voice stealing, 5 mixing buses (`Master`, `Sfx`, `Music`, `Ambience`, `Ui`), per-voice Biquad filters, 8-comb/4-allpass algorithmic `StereoReverb` (`Room`, `Hall`, `Cave`, `Outdoor`), and a Master soft-knee limiter.
 - **3D Spatialization & Synthesis:** Constant-power stereo panning, `InverseClamped` / `Linear` / `Exponential` attenuation, rear-hemisphere & distance air-absorption rolloff, Doppler pitch shifting, music cross-fading, zero-dependency `.wav` decoding (8/16/24/32-bit PCM & 32-bit float), procedural `SoundSynth`, and native CoreAudio / WASAPI / ALSA streaming.
 
 ### UI, HUD, Input & Live Settings (v0.3 M4)
@@ -465,8 +465,34 @@ ctest --test-dir build --output-on-failure
 | --- | --- |
 | **`StartaDeterminism`** | Bit-exact seed isolation, repeatable terrain/biome/cave generation, chunk seam parity, physics stability, camera basis, fixed clock, and temporal replay |
 | **`StartaSimulation`** | Repeated multi-chunk movement, streaming/eviction budgets, physics impulses, and pool/queue bounds stress tests |
-| **`StartaScenes`** | Entity/behavior lifecycle, `O(1)` lookup, parent-child hierarchy caching & cascade destroy, `Quat`/`Mat4`, `Animator`, `TextureLoader` (sRGB/linear), `ObjLoader` (`.obj`/`.mtl` + `d`/`Tr`), `GltfLoader` (`.glb` PBR, `alphaMode`, skeletons, animations), `AnimationPlayer` SLERP cross-fading & bone matrices, `AssetCache`, `ParticleEmitterComponent` determinism/bursts/bounce/presets, `TrailComponent`, `TimeOfDay`, `Frustum`, raycasts, `Projection`/`FrameSize`/`DynamicScaler`, and streamed-scene disposal |
-| **`StartaAudio`** | Offline WAV (8/16/24/32-bit float) decoding, `SoundSynth`, `AssetCache::sound`, 44.1→48 kHz Hermite resampling, 3D panning/attenuation/air-absorption, Doppler shifts, Cave reverb tails, per-voice Biquad filtering, bus mute isolation, 64-voice stealing, Master soft limiter, and `SceneAudio`/`AudioSourceComponent` lifecycle |
+| **`StartaScenes`** | Entity/behavior lifecycle, `O(1)` lookup, parent-child hierarchy caching & cascade destroy, re-entrancy-safe `Scene::clear()`, `Quat`/`Mat4`, `Animator`, `TextureLoader` (sRGB/linear), `ObjLoader` (`.obj`/`.mtl` + `d`/`Tr`), `GltfLoader` (`.glb` PBR, `alphaMode`, skeletons, animations, cyclic-node & bounds rejection), `AnimationPlayer` SLERP cross-fading & bone matrices, `AssetCache`, `AssetPaths::resolveWithin` traversal sandboxing, `ParticleEmitterComponent` determinism/bursts/bounce/presets, `TrailComponent`, `TimeOfDay`, `Frustum`, raycasts, `Projection`/`FrameSize`/`DynamicScaler`, and streamed-scene disposal |
+| **`StartaAudio`** | Offline WAV (8/16/24/32-bit float + malformed-chunk/NaN safety) decoding, `SoundSynth`, `AssetCache::sound`, 44.1→48 kHz Hermite resampling, 3D panning/attenuation/air-absorption, Doppler shifts, Cave & 96 kHz reverb tails, per-voice Biquad filtering, bus mute isolation, 64-voice stealing, Master soft limiter, SPSC RT-safety, and `SceneAudio`/`AudioSourceComponent` lifecycle |
+| **`StartaEngineLink`** | Headless compile/link smoke test for `StartaEngineLib` platform backends (`AudioDevice`, `GameHost`, `FrameSize`, `NOMINMAX` hygiene, and stack-footprint bounds) |
+
+### CMake Build Options & Sanitizers
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `STARTA_BUILD_TESTS` | `ON` (top-level) | Build headless CTest suites and optional native GPU/input targets |
+| `STARTA_ENABLE_WARNINGS` | `ON` (top-level) | Enable `-Wall -Wextra` (Clang/GCC) or `/W4 /permissive- /Zc:__cplusplus /utf-8` (MSVC) |
+| `STARTA_ENABLE_IPO` | `OFF` | Enable Link-Time Optimization (IPO/LTO) for `Release`/`RelWithDebInfo` builds |
+| `STARTA_ENABLE_ASAN` | `OFF` | Enable AddressSanitizer (Clang/GCC) |
+| `STARTA_ENABLE_UBSAN` | `OFF` | Enable UndefinedBehaviorSanitizer (Clang/GCC) |
+| `STARTA_ENABLE_TSAN` | `OFF` | Enable ThreadSanitizer (Clang/GCC; mutually exclusive with ASan/UBSan) |
+| `STARTA_NATIVE_CPU` | `OFF` | Tune for local CPU (`-mcpu=native` on ARM64, `-march=native` on x86) |
+
+Example sanitizer verification on macOS Apple Silicon:
+
+```sh
+cmake -S "Starta Engine Core" -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DSTARTA_ENABLE_ASAN=ON -DSTARTA_ENABLE_UBSAN=ON
+cmake --build build-asan --parallel
+ctest --test-dir build-asan --output-on-failure
+```
+
+### Continuous Integration (3-OS Matrix)
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) automatically builds `StartaCore`, `StartaEngineLib`, and all test targets and runs the headless CTest suites on **macOS Apple Silicon (`macos-15`)**, **Windows x64 MSVC (`windows-2022`)**, and **Linux x64 GCC (`ubuntu-24.04`)**, plus dedicated macOS **ASan + UBSan** and **TSan** jobs.
 
 ### Optional Native GPU & Input Suites
 
@@ -487,7 +513,8 @@ On macOS, `StartaMouseTests` and `StartaWindowKeysTests` are also available as o
 
 ```text
 Starta Engine Core/
-├── CMakeLists.txt           # StartaCore, StartaEngineLib, and test targets
+├── .github/workflows/ci.yml # 3-OS CI matrix (macOS ARM64, Windows MSVC, Linux GCC + Sanitizers)
+├── CMakeLists.txt           # StartaCore, StartaEngineLib, sanitizer/LTO options, and test targets
 ├── include/
 │   ├── assets/              # AssetCache, AssetPaths, ModelAsset, ModelLoader, TextureLoader
 │   ├── audio/               # AudioClip, AudioDevice, AudioDsp, AudioLoader, AudioMixer, SoundSynth
