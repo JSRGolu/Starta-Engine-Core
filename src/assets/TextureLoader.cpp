@@ -1,44 +1,90 @@
 #include "assets/TextureLoader.hpp"
+#include "assets/AssetPaths.hpp"
 #define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_PNM
+#define STBI_NO_PIC
+#define STBI_MAX_DIMENSIONS 16384
 #define STBI_FAILURE_USERMSG
-#include "../../third_party/stb/stb_image.h"
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define STBI_NEON
+#endif
+#include <stb/stb_image.h>
+#include <climits>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <new>
 namespace starta {
 namespace {
+constexpr std::size_t kMaxImageFileBytes = 128ull * 1024ull * 1024ull;
+constexpr std::uint64_t kMaxImagePixels = 64ull * 1024ull * 1024ull; // 256 MiB RGBA max
+
 LoadResult<TextureImagePtr> decodeMemory(std::span<const std::uint8_t> bytes, bool srgb,
                                          bool flipY) {
     if (bytes.empty())
         return LoadResult<TextureImagePtr>::failure("Empty image buffer");
+    if (bytes.size() > kMaxImageFileBytes || bytes.size() > std::size_t(INT_MAX))
+        return LoadResult<TextureImagePtr>::failure("Image buffer exceeds maximum allowed size");
+
+    int infoW = 0, infoH = 0, infoComp = 0;
+    if (stbi_info_from_memory(bytes.data(), int(bytes.size()), &infoW, &infoH, &infoComp)) {
+        if (infoW <= 0 || infoH <= 0 || infoW > STBI_MAX_DIMENSIONS || infoH > STBI_MAX_DIMENSIONS ||
+            std::uint64_t(infoW) * std::uint64_t(infoH) > kMaxImagePixels) {
+            return LoadResult<TextureImagePtr>::failure("Image dimensions exceed safety budget");
+        }
+    }
+
     stbi_set_flip_vertically_on_load_thread(flipY ? 1 : 0);
     int w = 0, h = 0, channels = 0;
-    stbi_uc *raw =
-        stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &channels, 4);
-    if (!raw || w <= 0 || h <= 0) {
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> raw(
+        stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &channels, 4),
+        &stbi_image_free);
+    if (!raw || w <= 0 || h <= 0 ||
+        std::uint64_t(w) * std::uint64_t(h) > kMaxImagePixels) {
         const char *reason = stbi_failure_reason();
         return LoadResult<TextureImagePtr>::failure(reason ? reason : "Failed to decode image");
     }
-    auto img = std::make_shared<TextureImage>();
-    img->width = unsigned(w);
-    img->height = unsigned(h);
-    img->srgb = srgb;
-    img->pixels.resize(std::size_t(w) * std::size_t(h) * 4);
-    std::memcpy(img->pixels.data(), raw, img->pixels.size());
-    stbi_image_free(raw);
-    return LoadResult<TextureImagePtr>::success(std::move(img));
+    try {
+        auto img = std::make_shared<TextureImage>();
+        img->width = unsigned(w);
+        img->height = unsigned(h);
+        img->srgb = srgb;
+        img->pixels.resize(std::size_t(w) * std::size_t(h) * 4);
+        std::memcpy(img->pixels.data(), raw.get(), img->pixels.size());
+        return LoadResult<TextureImagePtr>::success(std::move(img));
+    } catch (const std::bad_alloc &) {
+        return LoadResult<TextureImagePtr>::failure("Out of memory decoding image");
+    }
 }
 LoadResult<TextureImagePtr> decodeFile(const std::filesystem::path &path, bool srgb, bool flipY) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+        return LoadResult<TextureImagePtr>::failure("Could not open image: " +
+                                                    AssetPaths::pathToUtf8(path));
+    auto fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz == 0)
+        return LoadResult<TextureImagePtr>::failure("Empty image file: " +
+                                                    AssetPaths::pathToUtf8(path));
+    if (fsz > kMaxImageFileBytes)
+        return LoadResult<TextureImagePtr>::failure("Image file exceeds size limit: " +
+                                                    AssetPaths::pathToUtf8(path));
+    std::ifstream in(path, std::ios::binary);
     if (!in)
-        return LoadResult<TextureImagePtr>::failure("Could not open image: " + path.string());
-    auto sz = in.tellg();
-    if (sz <= 0)
-        return LoadResult<TextureImagePtr>::failure("Empty image file: " + path.string());
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char *>(bytes.data()), sz))
-        return LoadResult<TextureImagePtr>::failure("Could not read image: " + path.string());
-    return decodeMemory(bytes, srgb, flipY);
+        return LoadResult<TextureImagePtr>::failure("Could not open image: " +
+                                                    AssetPaths::pathToUtf8(path));
+    try {
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsz));
+        if (!in.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(fsz)))
+            return LoadResult<TextureImagePtr>::failure("Could not read image: " +
+                                                        AssetPaths::pathToUtf8(path));
+        return decodeMemory(bytes, srgb, flipY);
+    } catch (const std::bad_alloc &) {
+        return LoadResult<TextureImagePtr>::failure("Out of memory reading image: " +
+                                                    AssetPaths::pathToUtf8(path));
+    }
 }
 } // namespace
 

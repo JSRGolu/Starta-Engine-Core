@@ -17,7 +17,9 @@ class TextureCache {
     std::map<std::pair<ProceduralTexture, std::uint64_t>, GLuint> proceduralNormal;
     std::map<std::pair<ProceduralTexture, std::uint64_t>, GLuint> proceduralHeight;
     std::map<ParticleSprite, GLuint> particleSprites;
-    std::map<TextureImagePtr, GLuint, std::owner_less<TextureImagePtr>> custom;
+    std::map<std::weak_ptr<const TextureImage>, GLuint,
+             std::owner_less<std::weak_ptr<const TextureImage>>>
+        custom;
     GLuint upload(const TextureImage &, bool clampEdges = false);
 
   public:
@@ -42,6 +44,8 @@ class TextureCache {
     GLuint get(const TextureImagePtr &);
     /// Releases custom textures no longer referenced by any MaterialAsset.
     void prune();
+    /// Releases procedural textures belonging to stale terrain seeds.
+    void evictProceduralExcept(std::uint64_t activeSeed);
     float anisotropy() const { return maxAnisotropy; }
     std::size_t cachedCount() const {
         return procedural.size() + proceduralNormal.size() + proceduralHeight.size() +

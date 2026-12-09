@@ -12,7 +12,16 @@ class Subscription {
   public:
     explicit Subscription(std::function<void()> fn = {}) : disconnect(std::move(fn)) {}
     Subscription(Subscription &&other) noexcept : disconnect(std::exchange(other.disconnect, {})) {}
+    Subscription &operator=(Subscription &&other) noexcept {
+        if (this != &other) {
+            if (disconnect)
+                disconnect();
+            disconnect = std::exchange(other.disconnect, {});
+        }
+        return *this;
+    }
     Subscription(const Subscription &) = delete;
+    Subscription &operator=(const Subscription &) = delete;
     ~Subscription() {
         if (disconnect) {
             disconnect();
@@ -39,14 +48,15 @@ template <class Event> class Signal {
         });
     }
     void notify(const Event &e) const {
+        auto liveSlots = slots;
         std::vector<std::size_t> ids;
-        ids.reserve(slots->size());
-        for (auto &[id, fn] : *slots) {
+        ids.reserve(liveSlots->size());
+        for (auto &[id, fn] : *liveSlots) {
             ids.push_back(id);
         }
         for (auto id : ids) {
-            auto it = slots->find(id);
-            if (it != slots->end()) {
+            auto it = liveSlots->find(id);
+            if (it != liveSlots->end()) {
                 auto callback = it->second;
                 (*callback)(e);
             }

@@ -93,23 +93,27 @@ std::size_t ChunkStreamer::update(double) {
             ++it;
             continue;
         }
-        auto result = it->work.get();
-        auto current = world.find(it->coord);
-        if (it->generation == generation && it->epoch == time.epoch() &&
-            distance(it->coord, target) <= radius &&
-            (!current || current->revision == it->revision)) {
+        // Erase the job BEFORE calling .get() so a throwing worker never leaves a consumed
+        // future in `jobs` (which would otherwise throw std::future_error on every update).
+        Job finished = std::move(*it);
+        it = jobs.erase(it);
+        auto result = finished.work.get();
+        auto current = world.find(finished.coord);
+        if (finished.generation == generation && finished.epoch == time.epoch() &&
+            distance(finished.coord, target) <= radius &&
+            (!current || current->revision == finished.revision)) {
             world.publish(result.chunk, result.chunk.dirtyMesh ? &result.mesh : nullptr);
             ++published;
         } else {
             replan = true;
         }
         spareBuffers.push_back(std::move(result));
-        it = jobs.erase(it);
     }
     if (replan || center != target || plannedVersion != world.invalidationVersion()) {
         plan(target);
     }
-    requests.dispatch(budget - jobs.size());
+    if (jobs.size() < std::size_t(budget))
+        requests.dispatch(std::size_t(budget) - jobs.size());
     return published;
 }
 } // namespace starta

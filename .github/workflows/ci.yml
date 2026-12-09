@@ -1,0 +1,88 @@
+name: Starta Engine CI (macOS / Windows / Linux)
+
+on:
+  push:
+    branches: [main, "phase*", "feat*", "fix*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon (Release)
+            os: macos-15
+            config: Release
+            extra_targets: "StartaGpuTests StartaMouseTests StartaWindowKeysTests"
+          - name: Windows x64 MSVC (Release)
+            os: windows-2022
+            config: Release
+            extra_targets: "StartaGpuTests"
+          - name: Linux x64 GCC (Release)
+            os: ubuntu-24.04
+            config: Release
+            extra_targets: "StartaGpuTests"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgl1-mesa-dev libx11-dev libxrandr-dev libxcursor-dev libudev-dev libxi-dev
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=${{ matrix.config }} \
+            -DSTARTA_BUILD_TESTS=ON \
+            -DSTARTA_ENABLE_WARNINGS=ON
+
+      - name: Build (Core, EngineLib & Tests)
+        shell: bash
+        run: |
+          cmake --build build --config ${{ matrix.config }} --parallel
+          cmake --build build --config ${{ matrix.config }} --target ${{ matrix.extra_targets }} --parallel
+
+      - name: Run headless CTest suites
+        shell: bash
+        run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+
+  macos-sanitizers:
+    name: macOS Apple Silicon (ASan + UBSan & TSan)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure & Test (ASan + UBSan)
+        shell: bash
+        run: |
+          cmake -S . -B build-asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSTARTA_BUILD_TESTS=ON \
+            -DSTARTA_ENABLE_WARNINGS=ON \
+            -DSTARTA_ENABLE_ASAN=ON \
+            -DSTARTA_ENABLE_UBSAN=ON
+          cmake --build build-asan --parallel
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Configure & Test (TSan - Audio & Simulation)
+        shell: bash
+        run: |
+          cmake -S . -B build-tsan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSTARTA_BUILD_TESTS=ON \
+            -DSTARTA_ENABLE_WARNINGS=ON \
+            -DSTARTA_ENABLE_TSAN=ON
+          cmake --build build-tsan --target StartaAudioTests StartaSimulationTests StartaEngineLinkTests --parallel
+          ctest --test-dir build-tsan -R "StartaAudio|StartaSimulation|StartaEngineLink" --output-on-failure

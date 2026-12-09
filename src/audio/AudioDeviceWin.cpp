@@ -1,13 +1,28 @@
-#include "audio/AudioDevice.hpp"
-#include <audioclient.h>
-#include <atomic>
-#include <mmdeviceapi.h>
-#include <thread>
-#include <vector>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <audioclient.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <mmdeviceapi.h>
+#include <mmreg.h>
+#include "audio/AudioDevice.hpp"
+#include <atomic>
+#include <thread>
 namespace starta {
+namespace {
+// Local KSDATAFORMAT_SUBTYPE_IEEE_FLOAT avoids requiring ksguid.lib linkage across MSVC/MinGW.
+constexpr GUID kSubTypeIeeeFloat = {
+    0x00000003u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+} // namespace
+
 struct AudioDevice::Impl {
     std::atomic<bool> running{false};
+    std::atomic<int> ready{0}; // 0 = pending, 1 = ok, -1 = failed
     std::thread worker;
     AudioMixer *mixer = nullptr;
 
@@ -25,10 +40,18 @@ AudioDevice::AudioDevice(bool openOutput, std::uint32_t sampleRate) : mixer_(sam
     impl->mixer = &mixer_;
     impl->running.store(true, std::memory_order_release);
 
-    std::atomic<int> ready{0}; // 0 = pending, 1 = ok, -1 = failed
-    impl->worker = std::thread([inst = impl.get(), &ready]() {
+    impl->worker = std::thread([inst = impl.get()]() {
+        auto notifyReady = [&](int value) {
+            inst->ready.store(value, std::memory_order_release);
+            inst->ready.notify_all();
+        };
+
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool comInit = SUCCEEDED(hr);
+        if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+            notifyReady(-1);
+            return;
+        }
         IMMDeviceEnumerator *enumerator = nullptr;
         IMMDevice *device = nullptr;
         IAudioClient *client = nullptr;
@@ -63,7 +86,7 @@ AudioDevice::AudioDevice(bool openOutput, std::uint32_t sampleRate) : mixer_(sam
             FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                     reinterpret_cast<void **>(&client))) ||
             FAILED(client->GetMixFormat(&mixFmt))) {
-            ready.store(-1, std::memory_order_release);
+            notifyReady(-1);
             cleanup();
             return;
         }
@@ -78,35 +101,37 @@ AudioDevice::AudioDevice(bool openOutput, std::uint32_t sampleRate) : mixer_(sam
         fmt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
         fmt.Samples.wValidBitsPerSample = 32;
         fmt.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-        fmt.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        fmt.SubFormat = kSubTypeIeeeFloat;
 
         constexpr REFERENCE_TIME bufferDuration = 200000; // 20 ms
         DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                       AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        UINT32 bufferFrames = 0;
         if (!event ||
             FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, bufferDuration, 0,
                                       &fmt.Format, nullptr)) ||
             FAILED(client->SetEventHandle(event)) ||
+            FAILED(client->GetBufferSize(&bufferFrames)) || bufferFrames == 0 ||
             FAILED(client->GetService(__uuidof(IAudioRenderClient),
                                       reinterpret_cast<void **>(&render)))) {
-            ready.store(-1, std::memory_order_release);
+            notifyReady(-1);
             cleanup();
             return;
         }
 
-        UINT32 bufferFrames = 0;
-        client->GetBufferSize(&bufferFrames);
         if (FAILED(client->Start())) {
-            ready.store(-1, std::memory_order_release);
+            notifyReady(-1);
             cleanup();
             return;
         }
         started = true;
-        ready.store(1, std::memory_order_release);
+        notifyReady(1);
 
         while (inst->running.load(std::memory_order_acquire)) {
             WaitForSingleObject(event, 40);
+            if (!inst->running.load(std::memory_order_acquire))
+                break;
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding)))
                 break;
@@ -122,9 +147,8 @@ AudioDevice::AudioDevice(bool openOutput, std::uint32_t sampleRate) : mixer_(sam
         cleanup();
     });
 
-    while (ready.load(std::memory_order_acquire) == 0)
-        std::this_thread::yield();
-    if (ready.load(std::memory_order_acquire) == 1) {
+    impl->ready.wait(0, std::memory_order_acquire);
+    if (impl->ready.load(std::memory_order_acquire) == 1) {
         impl_ = std::move(impl);
         outputOpen_ = true;
     }

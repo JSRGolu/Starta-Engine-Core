@@ -1,6 +1,7 @@
 #include "ai/NavAgent.hpp"
 #include "ai/NavGrid.hpp"
 #include "assets/AssetCache.hpp"
+#include "assets/AssetPaths.hpp"
 #include "assets/ModelLoader.hpp"
 #include "assets/TextureLoader.hpp"
 #include "game/SettingsCodec.hpp"
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 using namespace starta;
 namespace {
 void check(bool ok, const char *message) {
@@ -280,8 +282,8 @@ void rayTests() {
           "Cascade destroy compacts subtree");
 
     // Multi-behavior entity + Animator keyframe & procedural sway/spin.
-    Blank animScene;
     Counts multiCounts;
+    Blank animScene;
     auto &bot = animScene.spawn("Bot", {0, 0, 0});
     bot.attach<Probe>(multiCounts);
     auto &anim = bot.attach<Animator>();
@@ -1062,7 +1064,8 @@ void milestone5PhysicsAiAndSerialization() {
 
     auto &rootEnt = sSrc.spawn("Fortress", {2, 1, -3});
     rootEnt.transform.rotation = {0.1, 0.8, 0.0};
-    rootEnt.mesh = MeshComponent{PrimitiveFactory::createCube()};
+    rootEnt.mesh.emplace();
+    rootEnt.mesh->asset = PrimitiveFactory::createCube();
     rootEnt.mesh->material = MaterialAsset::glass({0.3, 0.7, 1.0}, 0.4f, 0.08f);
     rootEnt.collider = ColliderComponent{Shape::Box, {2, 1, 2}, 0.5, 0, false,
                                          PhysicsLayer::World, PhysicsLayer::Player};
@@ -1071,7 +1074,8 @@ void milestone5PhysicsAiAndSerialization() {
 
     auto &childEnt = sSrc.spawn("Banner", {0, 2.5, 0});
     childEnt.setParent(rootEnt.id);
-    childEnt.mesh = MeshComponent{PrimitiveFactory::createSphere()};
+    childEnt.mesh.emplace();
+    childEnt.mesh->asset = PrimitiveFactory::createSphere();
     childEnt.trail.emplace();
     childEnt.trail->emission = 5.0f;
     sSrc.cameraTarget = rootEnt.id;
@@ -1099,6 +1103,229 @@ void milestone5PhysicsAiAndSerialization() {
     auto bad = SceneSerializer::deserialize("{not valid json", sDst);
     check(!bad.ok && !bad.error.empty(), "M5 SceneSerializer rejects malformed JSON safely");
 }
+
+void phase1SecurityAndHardening() {
+    using namespace starta;
+
+    // 1. AssetPaths::resolveWithin blocks path traversal, absolute, drive, UNC & percent-encoded escapes
+    auto tmpRoot = std::filesystem::temp_directory_path() / "starta_phase1_sandbox_test";
+    std::error_code ec;
+    std::filesystem::create_directories(tmpRoot / "sub", ec);
+    check(AssetPaths::resolveWithin(tmpRoot, "sub/tex.png").has_value(),
+          "AssetPaths::resolveWithin accepts normal relative path");
+    check(AssetPaths::resolveWithin(tmpRoot, "sub\\tex.png").has_value(),
+          "AssetPaths::resolveWithin normalizes Windows backslash separators");
+    check(!AssetPaths::resolveWithin({}, "sub/tex.png").has_value(),
+          "AssetPaths::resolveWithin rejects empty baseDir");
+    check(!AssetPaths::resolveWithin(tmpRoot, "../secret.txt").has_value(),
+          "AssetPaths::resolveWithin rejects .. traversal");
+    check(!AssetPaths::resolveWithin(tmpRoot, "%2e%2e%2fsecret.txt", true).has_value(),
+          "AssetPaths::resolveWithin rejects percent-encoded .. traversal");
+    check(!AssetPaths::resolveWithin(tmpRoot, "/etc/passwd").has_value(),
+          "AssetPaths::resolveWithin rejects absolute POSIX path");
+    check(!AssetPaths::resolveWithin(tmpRoot, "C:\\Windows\\win.ini").has_value(),
+          "AssetPaths::resolveWithin rejects Windows drive path");
+    check(!AssetPaths::resolveWithin(tmpRoot, "\\\\attacker\\share\\leak.png").has_value(),
+          "AssetPaths::resolveWithin rejects Windows UNC SMB path");
+    std::filesystem::remove_all(tmpRoot, ec);
+
+    // 2. GltfLoader rejects negative byteOffset/count wrap (OOB) and cyclic node graphs (stack overflow)
+    auto makeGlb = [](std::string_view jsonStr, const std::vector<std::uint8_t> &bin) {
+        std::string padded(jsonStr);
+        while (padded.size() % 4 != 0) padded.push_back(' ');
+        std::vector<std::uint8_t> binPad = bin;
+        while (binPad.size() % 4 != 0) binPad.push_back(0);
+        std::uint32_t total =
+            12u + 8u + std::uint32_t(padded.size()) +
+            (binPad.empty() ? 0u : (8u + std::uint32_t(binPad.size())));
+        std::vector<std::uint8_t> out;
+        auto pushU32 = [&](std::uint32_t v) {
+            out.push_back(std::uint8_t(v & 0xFFu));
+            out.push_back(std::uint8_t((v >> 8) & 0xFFu));
+            out.push_back(std::uint8_t((v >> 16) & 0xFFu));
+            out.push_back(std::uint8_t((v >> 24) & 0xFFu));
+        };
+        pushU32(0x46546C67u);
+        pushU32(2u);
+        pushU32(total);
+        pushU32(std::uint32_t(padded.size()));
+        pushU32(0x4E4F534Au);
+        out.insert(out.end(), padded.begin(), padded.end());
+        if (!binPad.empty()) {
+            pushU32(std::uint32_t(binPad.size()));
+            pushU32(0x004E4942u);
+            out.insert(out.end(), binPad.begin(), binPad.end());
+        }
+        return out;
+    };
+
+    std::vector<std::uint8_t> triBin(36, 0);
+    auto negOffsetGlb = makeGlb(
+        R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":-16,"byteLength":36}],)"
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],)"
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]})",
+        triBin);
+    auto negRes = ModelLoader::loadGlbMemory(negOffsetGlb);
+    check(!negRes.ok(), "GltfLoader rejects negative byteOffset signed-to-unsigned wrap");
+
+    auto cyclicGlb = makeGlb(
+        R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],)"
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],)"
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],)"
+        R"("nodes":[{"name":"A","mesh":0,"children":[1]},{"name":"B","children":[0]}]})",
+        triBin);
+    auto cycRes = ModelLoader::loadGlbMemory(cyclicGlb);
+    check(!cycRes.ok(), "GltfLoader rejects cyclic node hierarchy without stack overflow");
+
+    auto selfParentGlb = makeGlb(
+        R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],)"
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],)"
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],)"
+        R"("nodes":[{"name":"Self","mesh":0,"children":[0]}]})",
+        triBin);
+    check(!ModelLoader::loadGlbMemory(selfParentGlb).ok(), "GltfLoader rejects self-parenting node");
+
+    // 3. ModelAsset::recomputeBounds handles cyclic nodes iteratively & computes accurate off-center radius
+    {
+        ModelAsset asset;
+        SubMesh sm;
+        sm.mesh = std::make_shared<Mesh>(
+            Mesh{{-10.f, 0.f, 0.f, 0, 1, 0, 1, 1, 1}, {0.f, 10.f, 0.f, 0, 1, 0, 1, 1, 1}});
+        asset.subMeshes.push_back(sm);
+        asset.recomputeBounds();
+        check(asset.boundingRadius > 14.0,
+              "ModelAsset::recomputeBounds computes corner radius (>= sqrt(200)) for off-center AABB");
+        ModelNode n0, n1;
+        n0.parentIndex = 1;
+        n1.parentIndex = 0;
+        n0.subMeshes = {0};
+        asset.nodes = {n0, n1};
+        asset.recomputeBounds(); // Must not stack overflow
+        check(std::isfinite(asset.boundingRadius), "ModelAsset::recomputeBounds survives cyclic nodes");
+    }
+
+    // 4. Scene::clear() inside Behavior::onUpdate and onTriggerEnter/Exit does not UAF
+    {
+        struct ClearOnUpdate final : Behavior {
+            int *fired = nullptr;
+            explicit ClearOnUpdate(int *f) : fired(f) {}
+            void onUpdate(double) override {
+                ++(*fired);
+                scene().clear();
+            }
+        };
+        struct Blank2 final : Scene {
+            void build() override {}
+        } sc;
+        int fired = 0;
+        sc.spawn("A").attach<ClearOnUpdate>(&fired);
+        sc.spawn("B").attach<ClearOnUpdate>(&fired);
+        sc.tick(1. / 60., {});
+        check(fired == 1 && sc.entities().empty(),
+              "Scene::clear() inside Behavior::onUpdate aborts cleanly without UAF");
+
+        struct ClearOnTrigger final : Behavior {
+            int *enters = nullptr;
+            explicit ClearOnTrigger(int *e) : enters(e) {}
+            void onTriggerEnter(Entity *) override {
+                ++(*enters);
+                scene().clear();
+            }
+        };
+        int enters = 0;
+        auto &ta = sc.spawn("TA", {0, 0, 0});
+        ta.collider = ColliderComponent{Shape::Box, {1, 1, 1}, 0.5, 0., true};
+        ta.attach<ClearOnTrigger>(&enters);
+        auto &tb = sc.spawn("TB", {0.2, 0, 0});
+        tb.collider = ColliderComponent{Shape::Box, {1, 1, 1}, 0.5, 0., false};
+        sc.tick(1. / 60., {});
+        check(enters == 1 && sc.entities().empty(),
+              "Scene::clear() inside onTriggerEnter does not UAF or leave stale contacts");
+    }
+
+    // 5. AnimationPlayer rejects NaN/Inf speed and handles unsorted keyframes without OOB read
+    {
+        auto asset = std::make_shared<ModelAsset>();
+        ModelNode node;
+        node.name = "Root";
+        asset->nodes.push_back(node);
+        AnimationClip clip;
+        clip.name = "Spin";
+        clip.duration = 1.0;
+        NodeChannel ch;
+        ch.nodeIndex = 0;
+        // Deliberately unsorted timestamps to verify sampleVec3/sampleQuat bounds safety
+        ch.positions = {{0.8, {1, 0, 0}}, {0.2, {2, 0, 0}}, {0.5, {3, 0, 0}}};
+        ch.rotations = {{0.9, Quat::identity()}, {0.1, Quat::identity()}};
+        clip.channels.push_back(ch);
+        asset->clips.push_back(clip);
+
+        struct Blank3 final : Scene {
+            void build() override {}
+        } sc;
+        Entity &root = asset->spawnInto(sc, "Rig");
+        auto *anim = root.getBehavior<AnimationPlayer>();
+        check(anim != nullptr, "AnimationPlayer attached to animated ModelAsset");
+        anim->setSpeed(std::numeric_limits<float>::quiet_NaN());
+        check(std::isfinite(anim->speed()), "AnimationPlayer::setSpeed ignores NaN");
+        anim->setSpeed(std::numeric_limits<float>::infinity());
+        check(std::isfinite(anim->speed()), "AnimationPlayer::setSpeed ignores Inf");
+        sc.tick(1. / 60., {});
+    }
+
+    // 6. obbPair & overlapBox reject NaN inputs without returning +INFINITY depth
+    {
+        RigidBody a, b;
+        a.shape = Shape::Box;
+        a.position = {std::numeric_limits<double>::quiet_NaN(), 0, 0};
+        a.half = {1, 1, 1};
+        a.orientation = Quat::fromAxisAngle({0, 1, 0}, 0.5);
+        b.shape = Shape::Box;
+        b.position = {0, 0, 0};
+        b.half = {1, 1, 1};
+        b.orientation = Quat::fromAxisAngle({0, 1, 0}, 0.2);
+        check(!CollisionWorld::pair(a, b).has_value(),
+              "CollisionWorld::pair (OBB) rejects NaN position cleanly");
+
+        struct Blank4 final : Scene {
+            void build() override {}
+        } sc;
+        auto &box = sc.spawn("Box", {0, 0, 0});
+        box.collider = ColliderComponent{Shape::Box, {1, 1, 1}};
+        auto hits = sc.physics.overlapBox(sc, {std::numeric_limits<double>::quiet_NaN(), 0, 0},
+                                          {1, 1, 1});
+        check(hits.empty(), "PhysicsEngine::overlapBox rejects NaN query center");
+    }
+
+    // 7. Signal::notify survives owner destruction inside callback
+    {
+        auto sig = std::make_unique<Signal<int>>();
+        int called = 0;
+        auto sub1 = sig->observe([&](int) {
+            ++called;
+            sig.reset(); // Destroy owner mid-dispatch!
+        });
+        auto sub2 = sig->observe([&](int) { ++called; });
+        sig->notify(42);
+        check(called == 2 && !sig, "Signal::notify pins slots and survives owner destruction");
+    }
+
+    // 8. SettingsCodec rejects NaN floats without poisoning settings
+    {
+        GraphicsSettings gfx;
+        SettingsAudioState aud;
+        InputMap map = InputMap::defaults();
+        std::string poisoned = "[graphics]\nrenderScale=nan\n[audio]\nbus0Volume=nan\n"
+                               "[controls]\nmouseSensitivity=nan\ngamepadDeadzone=inf\n";
+        SettingsCodec::parse(poisoned, gfx, aud, map);
+        check(std::isfinite(aud.volumes[0]) && std::isfinite(map.mouseSensitivity) &&
+                  std::isfinite(map.gamepadDeadzone),
+              "SettingsCodec rejects NaN/Inf values without poisoning audio/camera/gamepad");
+    }
+}
 } // namespace
 int main() {
     try {
@@ -1109,9 +1336,11 @@ int main() {
         milestone3TransparencyParticlesAtmosphere();
         milestone4UiInputAndSettings();
         milestone5PhysicsAiAndSerialization();
+        phase1SecurityAndHardening();
         std::cout << "PASS scene lifecycle, contacts, camera, raycasts, stream disposal, "
                      "v0.3 M2 asset loaders/skinning, v0.3 M3 transparency/particles/trails/ToD, "
-                     "v0.3 M4 UI/InputMap/Gamepad/Settings, and v0.3 M5 OBB/Sweeps/NavGrid/JSON\n";
+                     "v0.3 M4 UI/InputMap/Gamepad/Settings, v0.3 M5 OBB/Sweeps/NavGrid/JSON, "
+                     "and Phase 1 security/hardening checks\n";
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';
         return 1;

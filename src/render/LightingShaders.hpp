@@ -185,7 +185,8 @@ vec3 srgbToLinear(vec3 c) {
 }
 vec3 toDisplay(vec3 c) {
     c = max(c, vec3(0.));
-    return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-7)), vec3(1. / 2.4)) - .055,
+               step(vec3(.0031308), c));
 }
 vec4 sampleTriplanar4(sampler2D tex, vec3 pos, vec3 n, float scale) {
     vec3 w = pow(abs(n), vec3(4.));
@@ -231,22 +232,25 @@ bool buildCotangentFrame(vec3 N, vec3 pos, vec2 uv, out mat3 TBN) {
     return true;
 }
 vec2 parallaxUv(vec2 uv, vec3 viewDirTs, float scale) {
+    vec2 uvDx = dFdx(uv);
+    vec2 uvDy = dFdy(uv);
     const float numLayers = 8.0;
     float layerDepth = 1.0 / numLayers;
     float currentLayerDepth = 0.0;
     vec2 P = viewDirTs.xy / max(viewDirTs.z, 0.25) * scale;
     vec2 deltaUv = P / numLayers;
     vec2 currentUv = uv;
-    float currentDepthMap = 1.0 - texture(heightMap, currentUv).r;
+    float currentDepthMap = 1.0 - textureGrad(heightMap, currentUv, uvDx, uvDy).r;
     for (int i = 0; i < 8; ++i) {
         if (currentLayerDepth >= currentDepthMap) break;
         currentUv -= deltaUv;
-        currentDepthMap = 1.0 - texture(heightMap, currentUv).r;
+        currentDepthMap = 1.0 - textureGrad(heightMap, currentUv, uvDx, uvDy).r;
         currentLayerDepth += layerDepth;
     }
     vec2 prevUv = currentUv + deltaUv;
     float afterDepth = currentDepthMap - currentLayerDepth;
-    float beforeDepth = (1.0 - texture(heightMap, prevUv).r) - (currentLayerDepth - layerDepth);
+    float beforeDepth =
+        (1.0 - textureGrad(heightMap, prevUv, uvDx, uvDy).r) - (currentLayerDepth - layerDepth);
     float denom = afterDepth - beforeDepth;
     float weight = abs(denom) > 1e-5 ? clamp(afterDepth / denom, 0.0, 1.0) : 0.0;
     return mix(currentUv, prevUv, weight);
@@ -447,9 +451,12 @@ void main() {
         lit = baseLinear * (lighting + vEmission) + emissiveTerm;
         outAlpha = alphaMode == 2 ? effAlpha : 1.;
     } else {
-        float NdotV = max(dot(n, V), 1e-4);
+        float NdotV = clamp(dot(n, V), 1e-4, 1.);
+        float oneMinusNV = 1. - NdotV;
+        float f2 = oneMinusNV * oneMinusNV;
+        float f5 = f2 * f2 * oneMinusNV;
         vec3 F0 = mix(vec3(.04), baseLinear, effMetallic);
-        vec3 Fenv = F0 + (max(vec3(1. - effRoughness), F0) - F0) * pow(1. - NdotV, 5.);
+        vec3 Fenv = F0 + (max(vec3(1. - effRoughness), F0) - F0) * f5;
         vec3 diffuseAmbient = (1. - Fenv) * (1. - effMetallic) * baseLinear * fill * matAo;
         vec3 direct = evalBrdf(baseLinear, n, V, sunDirection, effRoughness, effMetallic) * sunlight * sunVis;
         for (int i = 0; i < lightCount; ++i) {
@@ -482,7 +489,7 @@ void main() {
                                cos(worldTexPos.z * 2.6 - timeSec * 1.5)) * .0035;
             vec2 refUv = clamp(vec2(screenUv.x, 1. - screenUv.y) + ripple, vec2(.002), vec2(.998));
             vec3 waterRef = texture(planarTex, refUv).rgb;
-            float fresnel = .04 + .96 * pow(1. - NdotV, 5.);
+            float fresnel = .04 + .96 * f5;
             lit = mix(lit, waterRef, clamp(fresnel * .92, .08, .92));
         }
     }
@@ -534,10 +541,11 @@ float cloudFbm(vec2 p) {
 void main() {
     vec3 ray = normalize(forward + right * uv.x * aspect / focal + cross(right, forward) * uv.y / focal);
     float elev = clamp(ray.y, 0., 1.);
-    vec3 sky = mix(horizonColor, zenithColor, pow(smoothstep(0., .82, elev), .82));
+    vec3 sky = mix(horizonColor, zenithColor, pow(max(smoothstep(0., .82, elev), 1e-7), .82));
 
     // Warm Mie sunset/horizon scattering when sun is low
-    float sunsetBand = exp(-pow((sunDirection.y - .08) / .18, 2.)) * (1. - smoothstep(0., .42, elev));
+    float sunElev = (sunDirection.y - .08) / .18;
+    float sunsetBand = exp(-(sunElev * sunElev)) * (1. - smoothstep(0., .42, elev));
     float alignment = max(dot(ray, sunDirection), 0.);
     vec3 sunsetGlow = vec3(1.0, .42, .12) * sunsetBand * (.08 + .22 * pow(alignment, 4.));
     float disc = smoothstep(.99991, .99997, alignment);
@@ -590,8 +598,11 @@ void main() {
         pixel = vec4(linear, 1.);
         return;
     }
-    pixel = vec4(mix(12.92 * linear, 1.055 * pow(max(linear, vec3(0.)), vec3(1. / 2.4)) - .055,
-                     step(vec3(.0031308), linear)), 1.);
+    vec3 clampedLin = max(linear, vec3(0.));
+    pixel = vec4(mix(12.92 * clampedLin,
+                     1.055 * pow(max(clampedLin, vec3(1e-7)), vec3(1. / 2.4)) - .055,
+                     step(vec3(.0031308), clampedLin)),
+                 1.);
 })";
 
 // ---------------------------------------------------------------------------
@@ -662,6 +673,7 @@ void main() {
     vDepth = dot(rel, fwd);
     gl_Position = vec4(dot(rel, rgt) * focal / aspect, dot(rel, up) * focal,
                        projParams.x * vDepth + projParams.y, vDepth);
+    gl_ClipDistance[0] = dot(vec4(rel, 1.0), clipPlane);
     vUv = corner + 0.5;
     vColor = pColorAlpha;
 })";
@@ -702,7 +714,8 @@ out vec4 pixel;
 
 vec3 toDisplay(vec3 c) {
     c = max(c, vec3(0.));
-    return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-7)), vec3(1. / 2.4)) - .055,
+               step(vec3(.0031308), c));
 }
 void main() {
     vec4 tex = texture(spriteTex, vUv);
@@ -764,6 +777,7 @@ void main() {
     float d = dot(relPos, fwd);
     gl_Position = vec4(dot(relPos, rgt) * focal / aspect, dot(relPos, cross(rgt, fwd)) * focal,
                        projParams.x * d + projParams.y, d);
+    gl_ClipDistance[0] = dot(vec4(relPos, 1.0), clipPlane);
     vColor = hdrColor;
     vAlphaUv = alphaUv;
 })";
@@ -799,7 +813,8 @@ in vec3 vAlphaUv;
 out vec4 pixel;
 vec3 toDisplay(vec3 c) {
     c = max(c, vec3(0.));
-    return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(vec3(.0031308), c));
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-7)), vec3(1. / 2.4)) - .055,
+               step(vec3(.0031308), c));
 }
 void main() {
     float edge = smoothstep(0., .28, vAlphaUv.z) * smoothstep(1., .72, vAlphaUv.z);

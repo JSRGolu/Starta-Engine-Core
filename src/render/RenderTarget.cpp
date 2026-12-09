@@ -77,22 +77,39 @@ bool RenderTarget::resize(PixelSize size, int requestedSamples, bool hdr) {
     auto status = gl.CheckFramebufferStatus(FramebufferTarget);
 
     if (status == FramebufferComplete && clampedSamples > 1) {
-        gl.GenRenderbuffers(1, &msColor);
-        gl.BindRenderbuffer(RenderbufferTarget, msColor);
-        gl.RenderbufferStorageMultisample(RenderbufferTarget, clampedSamples, colorInternal,
-                                          GLsizei(size.x), GLsizei(size.y));
+        auto tryMsaa = [&](int samples) -> bool {
+            gl.GenRenderbuffers(1, &msColor);
+            gl.BindRenderbuffer(RenderbufferTarget, msColor);
+            gl.RenderbufferStorageMultisample(RenderbufferTarget, samples, colorInternal,
+                                              GLsizei(size.x), GLsizei(size.y));
 
-        gl.GenRenderbuffers(1, &msDepth);
-        gl.BindRenderbuffer(RenderbufferTarget, msDepth);
-        gl.RenderbufferStorageMultisample(RenderbufferTarget, clampedSamples, DepthComponent24,
-                                          GLsizei(size.x), GLsizei(size.y));
+            gl.GenRenderbuffers(1, &msDepth);
+            gl.BindRenderbuffer(RenderbufferTarget, msDepth);
+            gl.RenderbufferStorageMultisample(RenderbufferTarget, samples, DepthComponent24,
+                                              GLsizei(size.x), GLsizei(size.y));
 
-        gl.GenFramebuffers(1, &msFramebuffer);
-        gl.BindFramebuffer(FramebufferTarget, msFramebuffer);
-        gl.FramebufferRenderbuffer(FramebufferTarget, ColorAttachment0, RenderbufferTarget,
-                                     msColor);
-        gl.FramebufferRenderbuffer(FramebufferTarget, DepthAttachment, RenderbufferTarget, msDepth);
-        status = gl.CheckFramebufferStatus(FramebufferTarget);
+            gl.GenFramebuffers(1, &msFramebuffer);
+            gl.BindFramebuffer(FramebufferTarget, msFramebuffer);
+            gl.FramebufferRenderbuffer(FramebufferTarget, ColorAttachment0, RenderbufferTarget,
+                                         msColor);
+            gl.FramebufferRenderbuffer(FramebufferTarget, DepthAttachment, RenderbufferTarget,
+                                         msDepth);
+            if (gl.CheckFramebufferStatus(FramebufferTarget) == FramebufferComplete)
+                return true;
+            gl.DeleteFramebuffers(1, &msFramebuffer);
+            gl.DeleteRenderbuffers(1, &msColor);
+            gl.DeleteRenderbuffers(1, &msDepth);
+            msFramebuffer = msColor = msDepth = 0;
+            return false;
+        };
+
+        // Gracefully fall back if driver rejects RGBA16F multisample renderbuffers.
+        if (!tryMsaa(clampedSamples)) {
+            if (clampedSamples > 2 && tryMsaa(2))
+                clampedSamples = 2;
+            else
+                clampedSamples = 1;
+        }
     }
 
     gl.BindFramebuffer(DrawFramebuffer, GLuint(draw));

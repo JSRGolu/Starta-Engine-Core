@@ -1,6 +1,7 @@
 #pragma once
 #include "assets/ModelAsset.hpp"
 #include "scene/Behavior.hpp"
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -36,7 +37,10 @@ class AnimationPlayer final : public Behavior {
     bool playIndex(int index, bool loop = true, double blendSeconds = .15);
     void pause() { playing = false; }
     void resume() { playing = true; }
-    void setSpeed(float s) { playbackSpeed = s; }
+    void setSpeed(float s) {
+        if (std::isfinite(s))
+            playbackSpeed = s;
+    }
     float speed() const { return playbackSpeed; }
     bool isPlaying() const { return playing && current.clip >= 0; }
     std::string currentClip() const;
