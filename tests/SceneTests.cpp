@@ -1,3 +1,5 @@
+#include "ai/NavAgent.hpp"
+#include "ai/NavGrid.hpp"
 #include "assets/AssetCache.hpp"
 #include "assets/ModelLoader.hpp"
 #include "assets/TextureLoader.hpp"
@@ -12,6 +14,7 @@
 #include "scene/AnimationPlayer.hpp"
 #include "scene/Animator.hpp"
 #include "scene/SceneManager.hpp"
+#include "scene/SceneSerializer.hpp"
 #include "scene/TimeOfDay.hpp"
 #include <cstring>
 #include <fstream>
@@ -847,6 +850,255 @@ void milestone4UiInputAndSettings() {
         assertNoTextOverlapsOrClips(canvas);
     }
 }
+
+void milestone5PhysicsAiAndSerialization() {
+    // 1. Collision layers, Enter/Stay/Exit lifecycle, and destroy-inside-trigger safety
+    struct ContactLog {
+        int colEnter = 0, colStay = 0, colExit = 0;
+        int trigEnter = 0, trigStay = 0, trigExit = 0;
+        Entity *lastExitOther = reinterpret_cast<Entity *>(1);
+    };
+    class Logger final : public Behavior {
+        ContactLog &log;
+
+      public:
+        explicit Logger(ContactLog &l) : log(l) {}
+        void onCollisionEnter(Entity *) override { ++log.colEnter; }
+        void onCollisionStay(Entity *) override { ++log.colStay; }
+        void onCollisionExit(Entity *o) override { ++log.colExit; log.lastExitOther = o; }
+        void onTriggerEnter(Entity *) override { ++log.trigEnter; }
+        void onTriggerStay(Entity *) override { ++log.trigStay; }
+        void onTriggerExit(Entity *o) override { ++log.trigExit; log.lastExitOther = o; }
+    };
+
+    Blank s1;
+    ContactLog zoneLog, shieldLog;
+    auto &zone = s1.spawn("Zone", {0, 0, 0});
+    zone.collider = ColliderComponent{Shape::Sphere, {}, 1.5, 0, true,
+                                      PhysicsLayer::Trigger, PhysicsLayer::Player};
+    zone.attach<Logger>(zoneLog);
+
+    auto &shield = s1.spawn("Shield", {0, 0, 0});
+    shield.collider = ColliderComponent{Shape::Box, {1, 1, 1}, 0.5, 0, false,
+                                        PhysicsLayer::World, PhysicsLayer::Enemy}; // Ignores Player
+    shield.attach<Logger>(shieldLog);
+
+    auto &player = s1.spawn("Player", {0, 0, 0});
+    player.collider = ColliderComponent{Shape::Sphere, {}, 0.5, 0, false,
+                                        PhysicsLayer::Player, PhysicsLayer::All};
+    player.body = RigidBodyComponent{{}, 1.0, 0.0};
+
+    s1.tick(1. / 60., {});
+    check(zoneLog.trigEnter == 1 && zoneLog.trigStay == 0 && zoneLog.trigExit == 0,
+          "M5 TriggerEnter fires on first contact");
+    check(shieldLog.colEnter == 0, "M5 Symmetrical layer mask blocks unmasked solid collision");
+
+    s1.tick(1. / 60., {});
+    check(zoneLog.trigEnter == 1 && zoneLog.trigStay >= 1 && zoneLog.trigExit == 0,
+          "M5 TriggerStay fires while remaining inside trigger");
+
+    // Move player out of trigger -> TriggerExit
+    player.transform.position = {5, 0, 0};
+    s1.tick(1. / 60., {});
+    check(zoneLog.trigExit == 1 && zoneLog.lastExitOther == &player,
+          "M5 TriggerExit fires with other entity when separating");
+
+    // Re-enter and destroy player inside trigger -> surviving zone receives TriggerExit(nullptr)
+    player.transform.position = {0, 0, 0};
+    s1.tick(1. / 60., {});
+    check(zoneLog.trigEnter == 2, "M5 TriggerEnter fires again on re-entry");
+    player.destroy();
+    s1.tick(1. / 60., {});
+    check(zoneLog.trigExit == 2 && zoneLog.lastExitOther == nullptr,
+          "M5 Destroying entity inside trigger fires TriggerExit(nullptr) cleanly");
+
+    // 2. 3D OBB Colliders (45-deg wall raycast, 25-deg ramp grounding, OBB-OBB SAT, parented static OBB)
+    Blank s2;
+    auto &wall = s2.spawn("AngledWall", {0, 1, 0});
+    wall.transform.rotation = {0, pi / 4.0, 0};
+    wall.collider = ColliderComponent{Shape::Box, {3.0, 1.0, 0.2}, 0.5, 0, false,
+                                      PhysicsLayer::World, PhysicsLayer::All};
+    // Ray straight through origin hits the angled wall; ray at empty AABB corner misses!
+    auto hitWall = s2.physics.raycast(s2, {{0, 1, 5}, {0, 0, -1}}, 12.0, nullptr, false,
+                                      PhysicsLayer::World);
+    check(hitWall && hitWall->entity == &wall && std::abs(hitWall->normal.x) > 0.5,
+          "M5 Raycast hits 45-deg rotated OBB with rotated surface normal");
+    auto hitWallEdge = s2.physics.raycast(s2, {{2.0, 1, 5}, {0, 0, -1}}, 12.0, nullptr, false,
+                                          PhysicsLayer::World);
+    check(hitWallEdge && std::abs(hitWallEdge->point.z - 2.0) < 0.45,
+          "M5 Raycast respects exact OBB slab rather than enclosing AABB");
+    auto missEmpty = s2.physics.raycast(s2, {{2.0, 1, -2.0}, {0, 1, 0}}, 5.0);
+    check(!missEmpty, "M5 Raycast misses empty corner of 45-deg OBB's enclosing AABB");
+
+    // OBB vs OBB SAT separation on diagonal empty corner vs real overlap
+    RigidBody obbA, obbB;
+    obbA.shape = obbB.shape = Shape::Box;
+    obbA.half = obbB.half = {2.0, 0.5, 0.25};
+    obbA.position = {0, 0, 0};
+    obbA.orientation = Quat::fromAxisAngle({0, 1, 0}, pi / 4.0);
+    obbB.position = {1.3, 0, 1.3}; // Inside combined AABB, outside actual OBB!
+    obbB.orientation = obbA.orientation;
+    check(!CollisionWorld::pair(obbA, obbB).has_value(),
+          "M5 OBB-OBB SAT separates non-overlapping rotated boxes");
+    obbB.position = {0.25, 0, -0.25};
+    auto obbHit = CollisionWorld::pair(obbA, obbB);
+    check(obbHit.has_value() && obbHit->depth > 0.1,
+          "M5 OBB-OBB SAT detects overlapping rotated boxes with positive penetration");
+
+    // Capsule landing on pitched OBB ramp -> grounded with tilted normal
+    Blank sRamp;
+    auto &ramp = sRamp.spawn("Ramp", {0, 0, 0});
+    ramp.transform.rotation = {0.40, 0, 0}; // ~23 deg slope
+    ramp.collider = ColliderComponent{Shape::Box, {3.0, 0.25, 4.0}};
+    auto &walker = sRamp.spawn("Walker", {0, 1.3, 0});
+    walker.collider = ColliderComponent{Shape::Capsule, {}, 0.35, 0.45};
+    walker.body = RigidBodyComponent{{}, 1.0, 1.0, 0.8, 0.0};
+    for (int i = 0; i < 40; ++i)
+        sRamp.tick(1. / 60., {});
+    check(walker.body->grounded && walker.transform.position.y > 0.4,
+          "M5 Capsule stands grounded cleanly on pitched OBB ramp");
+
+    // Parented static OBB collider must keep its local offset after physics ticks
+    Blank sParent;
+    auto &hinge = sParent.spawn("Hinge", {5, 1, -2});
+    auto &door = sParent.spawn("Door", {1.5, 0, 0});
+    door.setParent(hinge.id);
+    door.collider = ColliderComponent{Shape::Box, {1.5, 1.0, 0.15}};
+    sParent.tick(1. / 60., {});
+    check(length(door.transform.position - Vec3{1.5, 0, 0}) < 1e-9,
+          "M5 Parented static OBB retains local transform across physics ticks");
+
+    // 3. Volumetric Sweeps (sphereCast rounded corner, razor-thin capsuleCast, CameraRig avoidance)
+    Blank sSweep;
+    auto &thinWall = sSweep.spawn("ThinWall", {0, 1, 0});
+    thinWall.transform.rotation = {0, 0.3, 0};
+    thinWall.collider = ColliderComponent{Shape::Box, {2.0, 1.5, 0.02}, 0.5, 0, false,
+                                          PhysicsLayer::World, PhysicsLayer::All};
+    auto capHit = sSweep.physics.capsuleCast(sSweep, {0, 1, 4}, 0.3, 0.5, {0, 0, -1}, 10.0,
+                                             nullptr, false, PhysicsLayer::World);
+    check(capHit && capHit->entity == &thinWall && capHit->distance > 3.2 && capHit->distance < 4.0,
+          "M5 capsuleCast catches 0.04m thin rotated wall with zero tunneling");
+
+    // Rounded Minkowski corner check: sphere of radius 0.5 passing at (1.35, 0, 1.35) misses a
+    // 1x1x1 box at origin (distance to corner (1,0,1) is sqrt(0.35^2+0.35^2)=0.495 vs 0.40 -> miss)
+    Blank sCorner;
+    auto &cube = sCorner.spawn("Cube", {0, 0, 0});
+    cube.collider = ColliderComponent{Shape::Box, {1, 1, 1}};
+    auto cornerMiss = sCorner.physics.sphereCast(sCorner, {{1.4, 0, 5}, {0, 0, -1}}, 0.5, 10.0);
+    check(cornerMiss.has_value(), "M5 sphereCast hits box edge within 0.5 radius");
+    auto trueMiss = sCorner.physics.sphereCast(sCorner, {{1.42, 1.42, 5}, {0, 0, -1}}, 0.5, 10.0);
+    check(!trueMiss.has_value(),
+          "M5 sphereCast uses rounded Minkowski corner (no false inflated-AABB hit)");
+
+    // CameraRig automatic wall avoidance
+    Blank sCam;
+    auto &hero = sCam.spawn("Hero", {0, 0, 0});
+    hero.collider = ColliderComponent{Shape::Capsule, {}, 0.35, 0.45, false,
+                                      PhysicsLayer::Player, PhysicsLayer::All};
+    auto &blocker = sCam.spawn("Blocker", {0, 1.5, 3.0});
+    blocker.collider = ColliderComponent{Shape::Box, {4.0, 2.5, 0.25}, 0.5, 0, false,
+                                         PhysicsLayer::World, PhysicsLayer::All};
+    sCam.cameraTarget = hero.id;
+    sCam.rig.mode = CameraMode::ThirdPerson;
+    sCam.rig.followOffset = {0, 2.0, 7.0};
+    sCam.rig.avoidCollisions = true;
+    sCam.tick(1. / 60., {});
+    check(sCam.rig.camera.position.z < 2.8,
+          "M5 CameraRig::avoidCollisions pulls camera in front of intervening wall");
+
+    // 4. Deterministic NavGrid baking, weighted A*, corner guard, LOS smoothing, NavAgentBehavior
+    Blank sNav;
+    auto &navWall = sNav.spawn("NavWall", {0, 1.0, 0});
+    navWall.transform.rotation = {0, 0.35, 0};
+    navWall.collider = ColliderComponent{Shape::Box, {0.4, 1.5, 3.5}, 0.5, 0, false,
+                                         PhysicsLayer::World, PhysicsLayer::All};
+    NavGrid grid = NavGrid::bakeFromScene(sNav, {-8, 0, -8}, {8, 0, 8}, 0.5, 0.4,
+                                          PhysicsLayer::World);
+    NavPath p1 = grid.findPath({-5, 0, 0}, {5, 0, 0}, {true, true});
+    NavPath p2 = grid.findPath({-5, 0, 0}, {5, 0, 0}, {true, true});
+    check(p1.found && p1.cells == p2.cells && p1.waypoints == p2.waypoints && p1.totalCost == p2.totalCost,
+          "M5 NavGrid A* is bit-exact deterministic");
+    check(p1.waypoints.size() < p1.cells.size(),
+          "M5 NavGrid LOS string-pulling reduces staircase waypoints cleanly");
+    for (const auto &cell : p1.cells)
+        check(grid.isWalkable(cell.x, cell.z), "M5 NavGrid path never enters blocked cells");
+
+    // Weighted terrain avoidance: mud cost=10 across direct line causes path to detour
+    NavGrid wGrid(-5, -5, 20, 20, 0.5, 1);
+    wGrid.markCostZone({0, 0, 0}, {1.5, 1.0, 1.5}, Quat::identity(), 12);
+    NavPath wPath = wGrid.findPath({-4, 0, 0}, {4, 0, 0}, {true, false});
+    check(wPath.found, "M5 Weighted NavGrid finds path around high-cost mud");
+    bool detoured = false;
+    for (const auto &wp : wPath.waypoints)
+        if (std::abs(wp.z) > 1.3)
+            detoured = true;
+    check(detoured, "M5 Weighted A* detours around high-cost mud zone");
+
+    // Dynamic obstacle gate blocking and reopening + NavAgentBehavior reaching goal
+    NavGrid gateGrid(-4, -4, 16, 16, 0.5, 1);
+    gateGrid.markBoxObstacle({0, 0, 0}, {0.3, 1.0, 4.0}, Quat::identity(), 0.25, true);
+    check(!gateGrid.findPath({-3, 0, 0}, {3, 0, 0}).found, "M5 Closed dynamic gate blocks A* path");
+    gateGrid.markBoxObstacle({0, 0, 0}, {0.3, 1.0, 1.0}, Quat::identity(), 0.25, false);
+    check(gateGrid.findPath({-3, 0, 0}, {3, 0, 0}).found, "M5 Opening dynamic gate restores path");
+
+    Blank sAgent;
+    auto &bot = sAgent.spawn("Bot", {-3, 0, 0});
+    auto &navBeh = bot.attach<NavAgentBehavior>(&gateGrid, 6.0);
+    sAgent.tick(1. / 60., {}); // triggers onStart
+    check(navBeh.setDestination({3, 0, 0}), "M5 NavAgentBehavior computes path");
+    for (int i = 0; i < 120; ++i)
+        sAgent.tick(1. / 60., {});
+    check(navBeh.arrived() && length(bot.transform.position - Vec3{3, 0, 0}) < 0.6,
+          "M5 NavAgentBehavior steers entity cleanly to destination");
+
+    // 5. JSON SceneSerializer full roundtrip & malformed input handling
+    Blank sSrc;
+    sSrc.lighting.sunIntensity = 1.42f;
+    sSrc.lighting.post.bloom = true;
+    sSrc.lighting.post.exposure = 1.35f;
+    sSrc.lighting.heightFogDensity = 0.03f;
+    sSrc.rig.mode = CameraMode::ThirdPerson;
+    sSrc.rig.avoidCollisions = true;
+
+    auto &rootEnt = sSrc.spawn("Fortress", {2, 1, -3});
+    rootEnt.transform.rotation = {0.1, 0.8, 0.0};
+    rootEnt.mesh = MeshComponent{PrimitiveFactory::createCube()};
+    rootEnt.mesh->material = MaterialAsset::glass({0.3, 0.7, 1.0}, 0.4f, 0.08f);
+    rootEnt.collider = ColliderComponent{Shape::Box, {2, 1, 2}, 0.5, 0, false,
+                                         PhysicsLayer::World, PhysicsLayer::Player};
+    rootEnt.particles = ParticleEmitterComponent::fire(1.2f);
+    rootEnt.pointLight = PointLightComponent{{1.0, 0.6, 0.2}, 3.5f, 12.f};
+
+    auto &childEnt = sSrc.spawn("Banner", {0, 2.5, 0});
+    childEnt.setParent(rootEnt.id);
+    childEnt.mesh = MeshComponent{PrimitiveFactory::createSphere()};
+    childEnt.trail.emplace();
+    childEnt.trail->emission = 5.0f;
+    sSrc.cameraTarget = rootEnt.id;
+
+    std::string json = SceneSerializer::serialize(sSrc);
+    Blank sDst;
+    auto res = SceneSerializer::deserialize(json, sDst);
+    check(res.ok && res.entitiesLoaded == 2, "M5 SceneSerializer deserializes all entities");
+    check(std::abs(sDst.lighting.sunIntensity - 1.42f) < 1e-4f && sDst.lighting.post.bloom &&
+              std::abs(sDst.lighting.post.exposure - 1.35f) < 1e-4f && sDst.rig.avoidCollisions,
+          "M5 SceneSerializer restores lighting, PostSettings, and CameraRig");
+    Entity *dstRoot = nullptr, *dstChild = nullptr;
+    for (const auto &e : sDst.entities()) {
+        if (e->name == "Fortress") dstRoot = e.get();
+        if (e->name == "Banner") dstChild = e.get();
+    }
+    check(dstRoot && dstChild && dstChild->parentId() == dstRoot->id &&
+              sDst.cameraTarget == dstRoot->id,
+          "M5 SceneSerializer preserves parent-child hierarchy and cameraTarget remap");
+    check(dstRoot->mesh && dstRoot->mesh->asset == PrimitiveFactory::createCube() &&
+              dstRoot->mesh->material && dstRoot->mesh->material->alphaMode == AlphaMode::Blend &&
+              dstRoot->collider && dstRoot->collider->layer == PhysicsLayer::World &&
+              dstRoot->particles && dstRoot->pointLight && dstChild->trail,
+          "M5 SceneSerializer preserves primitives, PBR/glass materials, colliders, lights, particles & trails");
+    auto bad = SceneSerializer::deserialize("{not valid json", sDst);
+    check(!bad.ok && !bad.error.empty(), "M5 SceneSerializer rejects malformed JSON safely");
+}
 } // namespace
 int main() {
     try {
@@ -856,9 +1108,10 @@ int main() {
         milestone2AssetsAndAnimation();
         milestone3TransparencyParticlesAtmosphere();
         milestone4UiInputAndSettings();
+        milestone5PhysicsAiAndSerialization();
         std::cout << "PASS scene lifecycle, contacts, camera, raycasts, stream disposal, "
                      "v0.3 M2 asset loaders/skinning, v0.3 M3 transparency/particles/trails/ToD, "
-                     "and v0.3 M4 UI/InputMap/Gamepad/Settings\n";
+                     "v0.3 M4 UI/InputMap/Gamepad/Settings, and v0.3 M5 OBB/Sweeps/NavGrid/JSON\n";
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';
         return 1;

@@ -6,6 +6,13 @@ Scene::~Scene() {
     objects.clear();
     idIndex.clear();
 }
+void Scene::clear() {
+    objects.clear();
+    idIndex.clear();
+    previous.clear();
+    next = 1;
+    cameraTarget = 0;
+}
 Entity &Scene::spawn(std::string name, Vec3 position) {
     auto id = next++;
     auto e = std::unique_ptr<Entity>(new Entity(*this, id, std::move(name)));
@@ -222,7 +229,7 @@ void Scene::tick(double dt, const GameInput &frame) {
     }
     if (auto target = find(cameraTarget)) {
         auto pos = worldTransform(*target, interpolateTransforms).position;
-        rig.follow(pos, dt);
+        rig.follow(pos, dt, this, target);
     }
     compactDead();
 }

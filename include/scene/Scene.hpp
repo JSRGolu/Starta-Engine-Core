@@ -8,7 +8,7 @@
 #include "scene/ProceduralWorld.hpp"
 #include "scene/SceneAudio.hpp"
 #include "scene/SceneLighting.hpp"
-#include <set>
+#include <map>
 #include <unordered_map>
 namespace starta {
 class UiContext;
@@ -16,7 +16,7 @@ class UiContext;
 class Scene {
     friend class Entity;
     using Pair = std::pair<std::uint64_t, std::uint64_t>;
-    using Contacts = std::set<Pair>;
+    using Contacts = std::map<Pair, bool>; // pair -> wasTrigger
     std::vector<std::unique_ptr<Entity>> objects;
     std::unordered_map<std::uint64_t, std::size_t> idIndex;
     Contacts previous;
@@ -56,6 +56,8 @@ class Scene {
     /// blend smoothly between 60 Hz ticks and propagate down to children.
     WorldTransform worldTransform(const Entity &, bool interpolated = false) const;
     const auto &entities() const { return objects; }
+    /// Removes all entities and resets contact history (used by SceneSerializer).
+    void clear();
     void enableWorld(Seeds seeds = {}, int radius = 3, int budget = 2);
     void tick(double dt, const GameInput &);
 };

@@ -6,7 +6,20 @@ void Entity::destroy() { parent.destroySubtree(*this); }
 void Entity::setParent(std::uint64_t newParentId) { parent.reparent(*this, newParentId); }
 RigidBody Entity::shape() const {
     RigidBody b;
-    b.position = parentEntity ? parent.worldTransform(*this, false).position : transform.position;
+    bool hasRot = parentEntity != 0 || transform.orientation.has_value() ||
+                  transform.rotation.x != 0.0 || transform.rotation.y != 0.0 ||
+                  transform.rotation.z != 0.0;
+    if (hasRot) {
+        WorldTransform wt = parent.worldTransform(*this, false);
+        b.position = wt.position;
+        Vec3 u0 = unit(wt.col0, {1, 0, 0});
+        Vec3 u1 = unit(wt.col1 - u0 * dot(wt.col1, u0), {0, 1, 0});
+        Vec3 u2 = cross(u0, u1);
+        b.orientation = Quat::fromBasis(u0, u1, u2);
+    } else {
+        b.position = transform.position;
+        b.orientation = Quat::identity();
+    }
     b.inverseMass = 0;
     if (collider) {
         b.shape = collider->shape;

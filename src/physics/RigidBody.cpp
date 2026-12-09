@@ -1,4 +1,6 @@
 #include "physics/RigidBody.hpp"
+#include <cmath>
+
 namespace starta {
 RigidBody RigidBody::player(Vec3 p) {
     RigidBody b;
@@ -11,6 +13,16 @@ RigidBody RigidBody::player(Vec3 p) {
     return b;
 }
 Vec3 RigidBody::extent() const {
-    return shape == Shape::Box ? half : Vec3{radius, radius + segment, radius};
+    if (shape != Shape::Box)
+        return Vec3{radius, radius + segment, radius};
+    if (isAxisAligned())
+        return half;
+    Vec3 c0, c1, c2;
+    orientation.toBasis(c0, c1, c2);
+    return {
+        std::abs(c0.x) * half.x + std::abs(c1.x) * half.y + std::abs(c2.x) * half.z,
+        std::abs(c0.y) * half.x + std::abs(c1.y) * half.y + std::abs(c2.y) * half.z,
+        std::abs(c0.z) * half.x + std::abs(c1.z) * half.y + std::abs(c2.z) * half.z,
+    };
 }
 } // namespace starta

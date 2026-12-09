@@ -1320,6 +1320,61 @@ void milestone4Checks(GlFunctions &gl) {
     std::cout << "PASS v0.3 Milestone 4 checks: translucent HUD alpha blend, full ASCII + icons, "
                  "SDF rounded panels, Retina 2x scissor clip, and live SettingsMenu draw\n";
 }
+void milestone5Checks(GlFunctions &gl) {
+    // Verify CameraRig::avoidCollisions pulls camera in front of an intervening OBB wall so the
+    // bright magenta target remains visible in the rendered framebuffer!
+    struct CamStage : Scene {
+        void build() override {}
+    } stage;
+    stage.lighting.sunIntensity = 0.f;
+    stage.lighting.ambient = {0, 0, 0};
+    stage.lighting.groundFill = {0, 0, 0};
+    stage.lighting.horizonColor = {0, 0, 0};
+    stage.lighting.zenithColor = {0, 0, 0};
+
+    auto &target = stage.spawn("Target", {0, 1.0, 0});
+    target.transform.scale = {0.8, 0.8, 0.8};
+    target.mesh = MeshComponent{PrimitiveFactory::createCube(), {1, 0, 1}, 3.5f};
+    target.collider = ColliderComponent{Shape::Sphere, {}, 0.5, 0, false,
+                                        PhysicsLayer::Player, PhysicsLayer::All};
+
+    auto &wall = stage.spawn("Wall", {0, 1.5, 3.0});
+    wall.transform.scale = {4.0, 2.5, 0.25};
+    wall.mesh = MeshComponent{PrimitiveFactory::createCube(), {0.05, 0.05, 0.05}, 0.f};
+    wall.collider = ColliderComponent{Shape::Box, wall.transform.scale, 0.5, 0, false,
+                                      PhysicsLayer::World, PhysicsLayer::All};
+
+    Renderer renderer(gl);
+    stage.cameraTarget = target.id;
+    stage.rig.mode = CameraMode::ThirdPerson;
+    stage.rig.followOffset = {0, 1.0, 6.5};
+    stage.rig.pivotOffset = {0, 0.0, 0};
+
+    auto readCenter = [&]() {
+        renderer.render(stage.rig.camera, {}, 160, 120, 3, false, &stage);
+        std::array<GLubyte, 4> px{};
+        gl.BindFramebuffer(ReadFramebuffer, 0);
+        glReadPixels(80, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        return px;
+    };
+
+    stage.rig.avoidCollisions = false;
+    stage.rig.follow(target.transform.position, 0.5, &stage, &target);
+    auto occluded = readCenter();
+    if (occluded[0] > 80)
+        throw std::runtime_error("M5 test wall failed to occlude unguarded camera");
+
+    stage.rig.avoidCollisions = true;
+    stage.rig.follow(target.transform.position, 0.5, &stage, &target);
+    auto clearPx = readCenter();
+    if (clearPx[0] < 180 || clearPx[2] < 180 || clearPx[1] > 40)
+        throw std::runtime_error("M5 CameraRig::avoidCollisions failed to pull camera clear of wall");
+
+    if (glGetError() != GL_NO_ERROR)
+        throw std::runtime_error("OpenGL error during v0.3 Milestone 5 checks");
+    std::cout << "PASS v0.3 Milestone 5 checks: CameraRig sphereCast wall avoidance keeps target "
+                 "unoccluded in live render\n";
+}
 void lightingChecks(GlFunctions &gl) {
     struct Stage : Scene {void build() override {}} stage;
     Renderer renderer(gl);
@@ -1418,6 +1473,7 @@ int main() {
         milestone2Checks(gl);
         milestone3Checks(gl);
         milestone4Checks(gl);
+        milestone5Checks(gl);
         WorldState world;
         TemporalEngine time;
         {

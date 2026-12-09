@@ -3,6 +3,7 @@
 #include "render/MaterialAsset.hpp"
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 namespace starta {
 using MeshAsset = std::shared_ptr<const Mesh>;
@@ -38,6 +39,7 @@ struct MeshComponent {
     std::vector<LodLevel> lods;      // Optional ascending distance LOD overrides (v0.3+)
     UvAsset uvs;                     // Optional per-vertex UVs for imported .obj/.glb (v0.3 M2)
     SkinDataPtr skin;                // Optional skeletal skinning weights (v0.3 M2)
+    std::string sourceTag;           // Optional primitive/asset tag for SceneSerializer (v0.3 M5)
 
     /// Selects the active mesh (and matching UVs) for a given camera distance.
     std::pair<const MeshAsset &, const UvAsset &> selectLod(double distance) const {

@@ -1,6 +1,7 @@
 #include "physics/BodyPartition.hpp"
 #include "physics/Solver.hpp"
 #include "scene/Scene.hpp"
+
 namespace starta {
 void Scene::simulate(double dt) {
     std::vector<Entity *> owners;
@@ -20,13 +21,17 @@ void Scene::simulate(double dt) {
                 b.velocity = {};
         }
         if (!e.collider) {
-            e.transform.position = b.position;
-            e.body->velocity = b.velocity;
+            if (e.body && b.inverseMass > 0) {
+                if (e.parentEntity == 0)
+                    e.transform.position = b.position;
+                e.body->velocity = b.velocity;
+            }
             continue;
         }
         owners.push_back(&e);
         bodies.push_back(b);
     }
+
     Contacts current;
     for (int pass = 0; pass < 4; ++pass) {
         if (procedural)
@@ -35,37 +40,44 @@ void Scene::simulate(double dt) {
                 if (b.inverseMass && !owners[i]->collider->isTrigger) {
                     if (auto hit = physics.collision.deepest(b)) {
                         Solver::resolve(b, nullptr, *hit);
-                        current.emplace(0, owners[i]->id);
+                        current[{0, owners[i]->id}] = false;
                     }
                 }
             }
         for (auto [i, j] : BodyPartition::candidates(bodies)) {
+            auto &ea = *owners[i], &eb = *owners[j];
+            if (!ea.collider->collidesWith(*eb.collider))
+                continue;
             auto &a = bodies[i], &b = bodies[j];
             auto hit = CollisionWorld::pair(a, b);
             if (!hit)
                 continue;
-            auto &ea = *owners[i], &eb = *owners[j];
-            current.emplace(std::min(ea.id, eb.id), std::max(ea.id, eb.id));
-            if (!ea.collider->isTrigger && !eb.collider->isTrigger)
+            bool isTrig = ea.collider->isTrigger || eb.collider->isTrigger;
+            current[{std::min(ea.id, eb.id), std::max(ea.id, eb.id)}] = isTrig;
+            if (!isTrig)
                 Solver::resolve(a, &b, *hit);
         }
     }
+
+    // Write back simulated state ONLY for dynamic bodies (protects parented static/kinematic OBBs).
     for (size_t i = 0; i < bodies.size(); ++i) {
         auto &e = *owners[i];
-        e.transform.position = bodies[i].position;
-        if (e.body) {
+        if (e.body && bodies[i].inverseMass > 0) {
+            if (e.parentEntity == 0) {
+                e.transform.position = bodies[i].position;
+            } else if (const Entity *par = find(e.parentEntity)) {
+                Mat4 invParent = worldTransform(*par, false).toMat4().inverseAffine();
+                e.transform.position = invParent.transformPoint(bodies[i].position);
+            }
             e.body->velocity = bodies[i].velocity;
             e.body->grounded = bodies[i].grounded;
         }
     }
-    for (auto [x, y] : current) {
-        if (previous.contains({x, y}))
-            continue;
-        auto a = find(x), b = find(y);
-        if (!b || (x && !a))
-            continue;
-        bool trigger =
-            (a && a->collider && a->collider->isTrigger) || (b->collider && b->collider->isTrigger);
+
+    enum class ContactPhase { Enter, Stay, Exit };
+    auto dispatch = [&](std::uint64_t x, std::uint64_t y, bool trigger, ContactPhase phase) {
+        Entity *a = x ? find(x) : nullptr;
+        Entity *b = y ? find(y) : nullptr;
         auto notify = [&](Entity *e, Entity *other) {
             if (!e || !e->active())
                 return;
@@ -76,15 +88,37 @@ void Scene::simulate(double dt) {
                 auto &s = *e->scripts[k];
                 if (!s.started)
                     continue;
-                if (trigger)
-                    s.onTriggerEnter(other);
-                else
-                    s.onCollisionEnter(other);
+                if (phase == ContactPhase::Enter) {
+                    if (trigger) s.onTriggerEnter(other);
+                    else s.onCollisionEnter(other);
+                } else if (phase == ContactPhase::Stay) {
+                    if (trigger) s.onTriggerStay(other);
+                    else s.onCollisionStay(other);
+                } else {
+                    if (trigger) s.onTriggerExit(other);
+                    else s.onCollisionExit(other);
+                }
             }
         };
+        if (phase != ContactPhase::Exit && (!b || (x && !a)))
+            return;
         notify(a, b);
         notify(b, a);
+    };
+
+    // Enter & Stay callbacks for active contacts
+    for (const auto &[pair, trigger] : current) {
+        bool existed = previous.find(pair) != previous.end();
+        dispatch(pair.first, pair.second, trigger,
+                 existed ? ContactPhase::Stay : ContactPhase::Enter);
     }
+
+    // Exit callbacks for contacts that separated or had an entity destroyed
+    for (const auto &[pair, wasTrigger] : previous) {
+        if (current.find(pair) == current.end())
+            dispatch(pair.first, pair.second, wasTrigger, ContactPhase::Exit);
+    }
+
     previous.swap(current);
 }
 } // namespace starta

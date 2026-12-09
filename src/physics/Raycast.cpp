@@ -1,7 +1,8 @@
 #include "scene/Scene.hpp"
 namespace starta {
 namespace {
-/// Entry/exit intersections of upright analytic solids. Rays starting inside report the exit.
+/// Entry/exit intersections of analytic solids (including rotated OBBs).
+/// Rays starting inside report the exit.
 std::optional<RayHit> intersect(Entity *e, RigidBody b, Ray ray, double limit) {
     Vec3 o = ray.origin - b.position, d = ray.direction;
     std::optional<RayHit> result;
@@ -10,6 +11,14 @@ std::optional<RayHit> intersect(Entity *e, RigidBody b, Ray ray, double limit) {
             result = RayHit{e, ray.origin + d * t, unit(n), t};
     };
     if (b.shape == Shape::Box) {
+        bool aligned = b.isAxisAligned();
+        Vec3 u0{1, 0, 0}, u1{0, 1, 0}, u2{0, 0, 1};
+        Vec3 loO = o, loD = d;
+        if (!aligned) {
+            b.orientation.toBasis(u0, u1, u2);
+            loO = {dot(o, u0), dot(o, u1), dot(o, u2)};
+            loD = {dot(d, u0), dot(d, u1), dot(d, u2)};
+        }
         double lo = -INFINITY, hi = INFINITY;
         Vec3 enter{}, leave{};
         auto slab = [&](double pos, double dir, double extent, Vec3 axis) {
@@ -31,10 +40,14 @@ std::optional<RayHit> intersect(Entity *e, RigidBody b, Ray ray, double limit) {
             }
             return lo <= hi;
         };
-        if (slab(o.x, d.x, b.half.x, {1, 0, 0}) && slab(o.y, d.y, b.half.y, {0, 1, 0}) &&
-            slab(o.z, d.z, b.half.z, {0, 0, 1})) {
-            accept(lo, enter);
-            accept(hi, leave);
+        if (slab(loO.x, loD.x, b.half.x, {1, 0, 0}) &&
+            slab(loO.y, loD.y, b.half.y, {0, 1, 0}) &&
+            slab(loO.z, loD.z, b.half.z, {0, 0, 1})) {
+            auto toWorld = [&](Vec3 n) {
+                return aligned ? n : (u0 * n.x + u1 * n.y + u2 * n.z);
+            };
+            accept(lo, toWorld(enter));
+            accept(hi, toWorld(leave));
         }
     } else {
         double seg = b.shape == Shape::Capsule ? b.segment : 0;
@@ -67,8 +80,10 @@ std::optional<RayHit> intersect(Entity *e, RigidBody b, Ray ray, double limit) {
     return result;
 }
 } // namespace
+
 std::optional<RayHit> PhysicsEngine::raycast(const Scene &s, Ray ray, double range,
-                                             const Entity *ignore, bool triggers) const {
+                                             const Entity *ignore, bool triggers,
+                                             std::uint32_t layerMask) const {
     if (!std::isfinite(range) || range <= 0 || !std::isfinite(length(ray.origin)) ||
         !std::isfinite(length(ray.direction)) || length(ray.direction) < 1e-10)
         return {};
@@ -82,11 +97,9 @@ std::optional<RayHit> PhysicsEngine::raycast(const Scene &s, Ray ray, double ran
     };
     for (auto &e : s.entities())
         if (e->active() && e.get() != ignore && e->collider &&
-            (triggers || !e->collider->isTrigger))
+            (e->collider->layer & layerMask) != 0u && (triggers || !e->collider->isTrigger))
             consider(e.get(), e->shape());
-    if (s.procedural) {
-        // Query only resident chunk bounds; exact mesh triangles include caves, vegetation and
-        // ruins.
+    if (s.procedural && (layerMask & (PhysicsLayer::Default | PhysicsLayer::World)) != 0u) {
         for (auto &c : s.terrain.residents()) {
             auto base = origin(c.coord);
             RigidBody bounds;

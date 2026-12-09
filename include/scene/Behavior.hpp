@@ -19,6 +19,10 @@ class Behavior {
     virtual void onUpdate(double) {}
     virtual void onFixedUpdate(double) {}
     virtual void onCollisionEnter(Entity *) {}
+    virtual void onCollisionStay(Entity *) {}
+    virtual void onCollisionExit(Entity *) {}
     virtual void onTriggerEnter(Entity *) {}
+    virtual void onTriggerStay(Entity *) {}
+    virtual void onTriggerExit(Entity *) {}
 };
 } // namespace starta
